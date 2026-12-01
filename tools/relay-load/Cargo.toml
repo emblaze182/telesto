@@ -1,0 +1,15 @@
+[package]
+name = "relay-load"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Load test for the media-relay crate: bridged calls at 50 packets per second per leg"
+
+[dependencies]
+libc = "0.2"
+media-relay = { path = "../../crates/media-relay" }
+audio = { workspace = true }
+opus = { workspace = true }
+srtp = { path = "../../crates/srtp" }

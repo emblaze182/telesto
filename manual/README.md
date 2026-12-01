@@ -1,0 +1,83 @@
+# SIP server manual: telesto
+
+`telesto` is a SIP server that bridges calls: it takes a call from
+one side, places it to the other, and carries the media between them.
+
+- [Starting](#starting) (this page)
+- [Options](options.md)
+- [Calls and media](calls-and-media.md)
+- [Operations](operations.md): reports, call records, draining, problems
+
+## What it does today
+
+- SIP over UDP, TCP and TLS (TLS 1.3, mutual), IPv4 and IPv6 on one
+  dual-stack socket.
+- **A route, or a script.** Every new INVITE is bridged to the address
+  given by `--route`, keeping the dialled user, unless a Lua script given
+  with `--script` decides otherwise: it can dial another target, answer
+  the call itself, hold it while it decides, or end it.
+- Media through the server: RTP and SRTP (keys in SDP, SDES), RTCP on
+  the RTP port (`rtcp-mux`), latching to the real source behind NAT.
+- Any codec is relayed when both sides share it. When they share none,
+  G.711 A-law and µ-law, G.722 and Opus are transcoded into each other.
+  Other codecs get 488.
+- Early media, reliable provisional responses (100rel and PRACK), late
+  offers (an INVITE with no SDP), forking (the first answer wins),
+  session timers, re-INVITE and hold.
+- Several signalling cores and media cores on one set of ports.
+- A busy core answers new calls with 503 and Retry-After.
+- A call record for every call, as JSON lines.
+- On SIGTERM it drains: new calls go elsewhere, running calls go on.
+
+Not built yet: configuration files, registration, the SIP proxy in front
+for TCP and TLS, the cluster, and calls to devices on a MoQT relay.
+
+## Starting
+
+`--route` and `--advertise` are required.
+
+```sh
+telesto --route 192.0.2.50:5060 --advertise 192.0.2.10
+```
+
+- `--route` is where every call goes: an address for UDP, or
+  `tcp:ADDRESS` or `tls:ADDRESS`.
+- `--advertise` is this server's address as peers reach it. It goes into
+  Via, Contact and SDP. Give it once per address family you use:
+  `--advertise 192.0.2.10 --advertise 2001:db8::10`.
+- SIP is on `[::]:5060` (UDP) unless `--listen` says otherwise.
+- Media ports are 20000 to 29999 on the advertised addresses unless
+  `--ports` and `--media` say otherwise.
+
+It prints what it listens on, then runs until it is stopped:
+
+```
+telesto: SIP on [::]:5060, route udp 192.0.2.50:5060, 1 signaling core
+telesto: receive buffer 8192 KB
+```
+
+### In the project's Docker setup
+
+```sh
+./run telesto --route 192.0.2.50:5060 --advertise 192.168.1.20
+```
+
+This builds the program and runs it with SIP on 5060 (UDP and TCP), TLS
+on 5061 and media on ports 20000 to 20199, published from the container
+so phones on your network can call. Give this machine's address on your
+network as `--advertise`. Certificate files must be inside the project
+folder.
+
+### What the machine needs
+
+- **Open ports:** the SIP port, and the whole media port range for UDP.
+  Each call leg uses one media port. With NAT, map them one to one.
+- **The media port range** should lie outside the kernel's range for
+  automatic ports (`net.ipv4.ip_local_port_range`, 32768 to 60999 by
+  default). Otherwise other programs can take media ports.
+- **A large receive buffer.** If the start line warns that it got less
+  than it asked for, give the process `CAP_NET_ADMIN`, or raise
+  `net.core.rmem_max` to the number the warning names. Otherwise a burst
+  of calls can be dropped.
+- **More addresses for more calls.** One address has about 64,000 ports.
+  Give `--media` several times to use more addresses.

@@ -1,0 +1,91 @@
+# Three ways to run the same image. Builds, tests and benchmarks run in
+# `dev`: no network and a read-only project folder, so a crate's build
+# script can neither send anything out nor change the source, `.git` or
+# `Cargo.lock`. Only `net` reaches the network, to download crates and the
+# advisory database (`./run fetch`, which runs no crate code) and to run
+# telesto for real calls. `edit` may write the project folder, for
+# `./run fmt` only.
+#
+# The codec comes from aoede, expected as a folder beside this one; it is
+# mounted read-only at /aoede, where `../aoede` leads from /work.
+x-common: &common
+  build:
+    context: ./docker
+    dockerfile: dev.Dockerfile
+  working_dir: /work
+  environment:
+    CARGO_TARGET_DIR: /target
+    CARGO_NET_OFFLINE: "true"
+  cap_add:
+    # Fault injection, and UDP buffers above the system limit.
+    - NET_ADMIN
+  security_opt:
+    # Docker blocks io_uring by default. This profile is Docker's default
+    # plus the three io_uring system calls.
+    - seccomp=./docker/seccomp-io-uring.json
+
+services:
+  dev:
+    <<: *common
+    network_mode: none
+    volumes:
+      - .:/work:ro
+      - ../aoede:/aoede:ro
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-advisories:/usr/local/cargo/advisory-dbs
+      - cargo-target:/target
+  net:
+    <<: *common
+    environment:
+      CARGO_TARGET_DIR: /target
+    volumes:
+      - .:/work:ro
+      - ../aoede:/aoede:ro
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-advisories:/usr/local/cargo/advisory-dbs
+      - cargo-target:/target
+  edit:
+    <<: *common
+    network_mode: none
+    volumes:
+      - .:/work
+      - ../aoede:/aoede:ro
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-target:/target
+
+  # Coverage-guided fuzzing only: its own image with a nightly compiler and
+  # cargo-fuzz, its own crates and build folder. `fuzz` runs with no
+  # network and the project read-only; findings and the corpus go to their
+  # own volume. `fuzz-net` only downloads the fuzz crate's dependencies.
+  fuzz:
+    build:
+      context: ./docker
+      dockerfile: fuzz.Dockerfile
+    image: telesto-fuzz:1
+    working_dir: /work
+    network_mode: none
+    environment:
+      CARGO_NET_OFFLINE: "true"
+    volumes:
+      - .:/work:ro
+      - ../aoede:/aoede:ro
+      - fuzz-registry:/usr/local/cargo/registry
+      - fuzz-target:/target
+      # cargo-fuzz writes here whatever it is told; the folder is in the
+      # project, ignored by git, and this volume makes it writable.
+      - fuzz-out:/work/fuzz/artifacts
+  fuzz-net:
+    image: telesto-fuzz:1
+    working_dir: /work
+    volumes:
+      - .:/work:ro
+      - ../aoede:/aoede:ro
+      - fuzz-registry:/usr/local/cargo/registry
+
+volumes:
+  cargo-registry:
+  cargo-advisories:
+  cargo-target:
+  fuzz-registry:
+  fuzz-target:
+  fuzz-out:

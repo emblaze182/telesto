@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+# The fuzz targets have their own lock file.
+exclude = ["fuzz"]
+members = [
+  "crates/cdr",
+  "crates/fsk",
+  "crates/media-relay",
+  "crates/script",
+  "crates/sdp",
+  "crates/session",
+  "crates/signal",
+  "crates/sip-dialog",
+  "crates/sip-message",
+  "crates/sip-server",
+  "crates/sip-transaction",
+  "crates/srtp",
+  "crates/tones",
+  "crates/udp-batch",
+  "tools/addr-bench",
+  "tools/iouring-check",
+  "tools/relay-bench",
+  "tools/relay-load",
+  "tools/sip-fuzz",
+  "tools/sip-load",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/emblaze182/telesto"
+publish = false
+
+[workspace.dependencies]
+# The Opus codec and the linear audio between codecs come from aoede,
+# expected as a folder beside this one.
+audio = { package = "aoede-audio", path = "../aoede/crates/aoede-audio" }
+opus = { package = "aoede", path = "../aoede/crates/aoede" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,23 @@
+[package]
+name = "media-relay"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "RTP relay for telesto: one worker per media core, with NAT latching"
+
+[dependencies]
+libc = "0.2"
+audio = { workspace = true }
+opus = { workspace = true }
+srtp = { path = "../srtp" }
+
+[dev-dependencies]
+tones = { path = "../tones" }
+srtp = { path = "../srtp" }
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "table"
+harness = false

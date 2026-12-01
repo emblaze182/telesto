@@ -1,0 +1,52 @@
+# Coverage-guided fuzz targets, built only in the fuzzing image with
+# a nightly compiler: `./run fuzz <target> [seconds]`. Not part of the
+# workspace, with its own lock file, so libfuzzer-sys never reaches the
+# server's dependencies or its cargo-deny check.
+[package]
+name = "telesto-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+session = { path = "../crates/session" }
+sip-message = { path = "../crates/sip-message" }
+sip-server = { path = "../crates/sip-server" }
+srtp = { path = "../crates/srtp" }
+
+[[bin]]
+name = "parser"
+path = "fuzz_targets/parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "core"
+path = "fuzz_targets/core.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cores"
+path = "fuzz_targets/cores.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream"
+path = "fuzz_targets/stream.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

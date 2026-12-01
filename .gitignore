@@ -1,0 +1,15 @@
+# Rust build output
+target/
+
+# macOS
+.DS_Store
+
+# Cargo.lock hash of the last ./run fetch
+.fetched-lock
+
+# Fuzzing output; the folder itself must exist, as a volume is mounted on it
+fuzz/artifacts/*
+!fuzz/artifacts/.gitkeep
+
+# Raw benchmark data
+bench-raw/

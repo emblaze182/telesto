@@ -1,0 +1,18 @@
+[package]
+name = "sip-load"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Load test for the signaling core over real UDP, TCP or TLS: calls through sip_server::run and a media relay"
+
+[dependencies]
+cdr = { path = "../../crates/cdr" }
+libc = "0.2"
+media-relay = { path = "../../crates/media-relay" }
+# Test certificates for --transport tls.
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+signal = { path = "../../crates/signal" }
+sip-server = { path = "../../crates/sip-server" }

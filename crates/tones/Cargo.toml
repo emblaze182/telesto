@@ -1,0 +1,12 @@
+[package]
+name = "tones"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "telesto module: sequences of tones heard in a call's audio, by a detector made for packet loss"
+
+[dependencies]
+audio = { workspace = true }
+signal = { path = "../signal" }

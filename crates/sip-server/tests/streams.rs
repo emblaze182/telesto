@@ -1,0 +1,656 @@
+//! The core over TCP and TLS flows, in process: framing, keepalives,
+//! what goes back on which connection, and what a stream changes in Via,
+//! Contact and the timers. Real connections are in `net.rs`.
+
+use session::{Endpoint, Family, Media, MediaError};
+use sip_server::{Config, Core, Flow, Holding, Protocol, Taken, Transport};
+use srtp::{MasterKey, Suite};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct FakeMedia {
+    next: u64,
+}
+
+impl Media for FakeMedia {
+    fn pick_core(&mut self) -> usize {
+        0
+    }
+    fn add(&mut self, _: usize, _: Family) -> Result<Endpoint, MediaError> {
+        self.next += 1;
+        Ok(Endpoint {
+            id: self.next,
+            address: format!("192.0.2.1:{}", 30_000 + self.next * 2)
+                .parse()
+                .unwrap(),
+        })
+    }
+    fn map_payload_types(&mut self, _: u64, _: &[(u8, u8)]) -> Result<(), MediaError> {
+        Ok(())
+    }
+    fn set_srtp(
+        &mut self,
+        _: u64,
+        _: Option<(Suite, MasterKey, MasterKey)>,
+    ) -> Result<(), MediaError> {
+        Ok(())
+    }
+    fn set_clock_rate(&mut self, _: u64, _: u32) -> Result<(), MediaError> {
+        Ok(())
+    }
+    fn set_rtcp(&mut self, _: u64, _: bool) -> Result<(), MediaError> {
+        Ok(())
+    }
+    fn bridge(&mut self, _: u64, _: u64) -> Result<(), MediaError> {
+        Ok(())
+    }
+    fn remove(&mut self, _: u64) {}
+    fn new_key(&mut self) -> Result<MasterKey, MediaError> {
+        Ok(MasterKey::from_bytes(&[9; 30]))
+    }
+}
+
+#[derive(Default)]
+struct Capture(Vec<(String, Flow)>);
+
+impl Transport for Capture {
+    fn send(&mut self, bytes: &[u8], to: Flow) {
+        self.0
+            .push((String::from_utf8_lossy(bytes).into_owned(), to));
+    }
+}
+
+const CALLER: &str = "192.0.2.10:40001";
+const CALLEE: &str = "198.51.100.20:5060";
+
+fn caller() -> SocketAddr {
+    CALLER.parse().unwrap()
+}
+
+fn callee() -> SocketAddr {
+    CALLEE.parse().unwrap()
+}
+
+fn header<'a>(text: &'a str, name: &str) -> &'a str {
+    text.lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+        .unwrap_or_else(|| panic!("no {name} in\n{text}"))
+}
+
+const SDP: &str = "v=0\r\no=a 1 1 IN IP4 192.0.2.10\r\ns=-\r\nc=IN IP4 192.0.2.10\r\nt=0 0\r\n\
+m=audio 40000 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=rtcp-mux\r\n";
+
+fn invite(via: &str) -> String {
+    format!(
+        "INVITE sip:4100@192.0.2.1 SIP/2.0\r\nVia: SIP/2.0/{via} {CALLER};branch=z9hG4bKinv\r\n\
+Max-Forwards: 70\r\nFrom: <sip:alice@192.0.2.10>;tag=a1\r\nTo: <sip:4100@192.0.2.1>\r\n\
+Call-ID: c1@test\r\nCSeq: 1 INVITE\r\nContact: <sip:alice@{CALLER};transport=tcp>\r\n\
+Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{SDP}",
+        SDP.len()
+    )
+}
+
+fn options(branch: &str) -> String {
+    format!(
+        "OPTIONS sip:192.0.2.1 SIP/2.0\r\nVia: SIP/2.0/TCP {CALLER};branch=z9hG4bK{branch}\r\n\
+Max-Forwards: 70\r\nFrom: <sip:alice@192.0.2.10>;tag=o1\r\nTo: <sip:192.0.2.1>\r\n\
+Call-ID: o-{branch}@test\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n"
+    )
+}
+
+fn response(request: &str, status: &str, tag: &str, body: &str) -> String {
+    let mut text = format!("SIP/2.0 {status}\r\n");
+    for name in ["Via", "From", "Call-ID", "CSeq"] {
+        text.push_str(&format!("{name}: {}\r\n", header(request, name)));
+    }
+    text.push_str(&format!("To: {};tag={tag}\r\n", header(request, "To")));
+    text.push_str(&format!("Contact: <sip:peer@{CALLEE};transport=tcp>\r\n"));
+    if !body.is_empty() {
+        text.push_str("Content-Type: application/sdp\r\n");
+    }
+    text.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    text
+}
+
+struct Harness {
+    core: Core<Capture>,
+    media: FakeMedia,
+    now: Instant,
+}
+
+impl Harness {
+    fn new(route_protocol: Protocol) -> Self {
+        Self::with_session_timers(route_protocol, None)
+    }
+
+    fn with_session_timers(
+        route_protocol: Protocol,
+        session_timers: Option<sip_server::SessionTimers>,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            core: Core::new(
+                Config {
+                    port: 5060,
+                    advertise_v4: Some("192.0.2.1".parse().unwrap()),
+                    advertise_v6: None,
+                    route: callee(),
+                    route_protocol,
+                    tcp_port: 5070,
+                    tls_port: 5071,
+                    timers: Default::default(),
+                    session_timers,
+                    timer_c: sip_server::TIMER_C,
+                    core: 0,
+                    signals: Default::default(),
+                    admission: Default::default(),
+                },
+                Capture::default(),
+                now,
+            ),
+            media: FakeMedia::default(),
+            now,
+        }
+    }
+
+    fn stream(&mut self, bytes: &[u8], from: Flow) -> Taken {
+        self.core
+            .receive_stream(bytes, from, self.now, &mut self.media)
+    }
+
+    fn sent(&mut self) -> Vec<(String, Flow)> {
+        std::mem::take(&mut self.core.transport().0)
+    }
+
+    fn advance(&mut self, by: Duration) {
+        let end = self.now + by;
+        while let Some(due) = self.core.next_timer().filter(|due| *due <= end) {
+            self.now = due.max(self.now);
+            self.core.timers(self.now, &mut self.media);
+        }
+        self.now = end;
+    }
+}
+
+fn tcp(peer: SocketAddr, connection: u64) -> Flow {
+    Flow {
+        protocol: Protocol::Tcp,
+        peer,
+        connection,
+    }
+}
+
+/// A call over TCP both ways: every answer to the caller goes back on the
+/// connection its INVITE came on, and our INVITE to the route goes over
+/// TCP, saying so in its Via, Request-URI and Contact, with our TCP port.
+#[test]
+fn a_call_over_tcp_answers_on_its_connection_and_dials_over_tcp() {
+    let mut h = Harness::new(Protocol::Tcp);
+    let from_caller = tcp(caller(), 17);
+    let invite = invite("TCP");
+    assert_eq!(
+        h.stream(invite.as_bytes(), from_caller),
+        Taken::Bytes(invite.len())
+    );
+    let sent = h.sent();
+    let (ours, to) = sent
+        .iter()
+        .find(|(text, _)| text.starts_with("INVITE "))
+        .expect("our INVITE")
+        .clone();
+    assert_eq!(to, tcp(callee(), 0));
+    assert!(
+        ours.starts_with("INVITE sip:4100@198.51.100.20:5060;transport=tcp SIP/2.0\r\n"),
+        "{ours}"
+    );
+    assert!(header(&ours, "Via").starts_with("SIP/2.0/TCP 192.0.2.1:5070;branch="));
+    assert_eq!(
+        header(&ours, "Contact"),
+        "<sip:telesto@192.0.2.1:5070;transport=tcp>"
+    );
+    for (text, to) in &sent {
+        if text.starts_with("SIP/2.0 ") {
+            assert_eq!(*to, from_caller, "{text}");
+        }
+    }
+
+    // The callee answers on the connection we opened.
+    let from_callee = tcp(callee(), 18);
+    let ok = response(&ours, "200 OK", "b1", SDP);
+    assert_eq!(h.stream(ok.as_bytes(), from_callee), Taken::Bytes(ok.len()));
+    let sent = h.sent();
+    let (ack, to) = sent
+        .iter()
+        .find(|(text, _)| text.starts_with("ACK "))
+        .expect("our ACK");
+    assert_eq!(to.protocol, Protocol::Tcp);
+    assert_eq!(to.peer, callee());
+    assert!(header(ack, "Via").starts_with("SIP/2.0/TCP "));
+    let (ok, to) = sent
+        .iter()
+        .find(|(text, _)| text.starts_with("SIP/2.0 200"))
+        .expect("our 200");
+    assert_eq!(*to, from_caller);
+    assert_eq!(
+        header(ok, "Contact"),
+        "<sip:telesto@192.0.2.1:5070;transport=tcp>"
+    );
+}
+
+/// The caller over TCP, the route over UDP: each side keeps its own.
+#[test]
+fn a_call_from_tcp_to_udp_keeps_each_side_s_protocol() {
+    let mut h = Harness::new(Protocol::Udp);
+    h.stream(invite("TCP").as_bytes(), tcp(caller(), 17));
+    let sent = h.sent();
+    let (ours, to) = sent
+        .iter()
+        .find(|(text, _)| text.starts_with("INVITE "))
+        .unwrap();
+    assert_eq!(*to, Flow::udp(callee()));
+    assert!(header(ours, "Via").starts_with("SIP/2.0/UDP 192.0.2.1:5060;"));
+    assert!(ours.starts_with("INVITE sip:4100@198.51.100.20:5060 SIP/2.0"));
+    assert!(sent
+        .iter()
+        .any(|(text, to)| text.starts_with("SIP/2.0 100") && *to == tcp(caller(), 17)));
+}
+
+/// TLS: our TLS port and `transport=tls`.
+#[test]
+fn a_tls_route_says_tls_and_our_tls_port() {
+    let mut h = Harness::new(Protocol::Tls);
+    let flow = Flow {
+        protocol: Protocol::Tls,
+        peer: caller(),
+        connection: 20,
+    };
+    h.stream(invite("TLS").as_bytes(), flow);
+    let sent = h.sent();
+    let (ours, to) = sent
+        .iter()
+        .find(|(text, _)| text.starts_with("INVITE "))
+        .unwrap();
+    assert_eq!(to.protocol, Protocol::Tls);
+    assert!(header(ours, "Via").starts_with("SIP/2.0/TLS 192.0.2.1:5071;"));
+    assert!(ours.starts_with("INVITE sip:4100@198.51.100.20:5060;transport=tls SIP/2.0"));
+    assert_eq!(
+        header(ours, "Contact"),
+        "<sip:telesto@192.0.2.1:5071;transport=tls>"
+    );
+}
+
+/// A stream retransmits for us (RFC 3261 17.1.1.2): our INVITE goes once,
+/// where over UDP Timer A repeats it.
+#[test]
+fn nothing_is_retransmitted_on_a_stream() {
+    for (protocol, expected) in [(Protocol::Tcp, 1), (Protocol::Udp, 4)] {
+        let mut h = Harness::new(protocol);
+        h.stream(invite("TCP").as_bytes(), tcp(caller(), 17));
+        h.advance(Duration::from_millis(3_600));
+        let invites = h
+            .sent()
+            .iter()
+            .filter(|(text, _)| text.starts_with("INVITE "))
+            .count();
+        assert_eq!(invites, expected, "{protocol:?}");
+    }
+}
+
+/// Messages arrive one after another and in pieces; each is taken whole,
+/// and a piece waits for the rest.
+#[test]
+fn messages_are_taken_whole_from_a_stream() {
+    let mut h = Harness::new(Protocol::Tcp);
+    let flow = tcp(caller(), 17);
+    let first = options("o1");
+    let second = options("o2");
+    let mut bytes = first.clone().into_bytes();
+    bytes.extend_from_slice(&second.as_bytes()[..40]);
+    assert_eq!(h.stream(&bytes, flow), Taken::Bytes(first.len()));
+    assert_eq!(h.stream(&bytes[first.len()..], flow), Taken::Incomplete);
+    assert_eq!(
+        h.stream(second.as_bytes(), flow),
+        Taken::Bytes(second.len())
+    );
+    let answers: Vec<_> = h
+        .sent()
+        .into_iter()
+        .filter(|(text, to)| text.starts_with("SIP/2.0 200") && *to == flow)
+        .collect();
+    assert_eq!(answers.len(), 2);
+}
+
+/// RFC 5626 4.4.1: a double CRLF gets one CRLF back on the same flow; a
+/// single CRLF is taken and answered with nothing.
+#[test]
+fn a_keepalive_ping_gets_a_pong() {
+    let mut h = Harness::new(Protocol::Tcp);
+    let flow = tcp(caller(), 17);
+    assert_eq!(h.stream(b"\r\n\r\n", flow), Taken::Bytes(4));
+    assert_eq!(h.sent(), vec![("\r\n".to_owned(), flow)]);
+    assert_eq!(h.stream(b"\r\n", flow), Taken::Bytes(2));
+    assert!(h.sent().is_empty());
+}
+
+/// No Content-Length on a stream: where the next message starts is not
+/// known, so the stream closes.
+#[test]
+fn a_message_without_content_length_closes_the_stream() {
+    let mut h = Harness::new(Protocol::Tcp);
+    let text = options("o1").replace("Content-Length: 0\r\n", "");
+    assert_eq!(h.stream(text.as_bytes(), tcp(caller(), 17)), Taken::Close);
+}
+
+/// A bad header in a message whose length is known: 400 for it, and the
+/// stream goes on.
+#[test]
+fn a_bad_message_with_a_length_gets_400_and_the_stream_goes_on() {
+    let mut h = Harness::new(Protocol::Tcp);
+    let flow = tcp(caller(), 17);
+    let bad = options("o1").replace("CSeq: 1 OPTIONS", "CSeq: broken");
+    let good = options("o2");
+    let mut bytes = bad.clone().into_bytes();
+    bytes.extend_from_slice(good.as_bytes());
+    assert_eq!(h.stream(&bytes, flow), Taken::Bytes(bad.len()));
+    let sent = h.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].0.starts_with("SIP/2.0 400"), "{}", sent[0].0);
+    assert_eq!(sent[0].1, flow);
+    assert_eq!(
+        h.stream(&bytes[bad.len()..], flow),
+        Taken::Bytes(good.len())
+    );
+    assert!(h.sent()[0].0.starts_with("SIP/2.0 200"));
+}
+
+/// A refusal from the route over TCP reaches the caller, and is
+/// acknowledged: on a stream the INVITE's transaction ends with a zero
+/// Timer D (RFC 3261 17.1.1.2), after the refusal has been handled.
+#[test]
+fn a_refusal_over_tcp_reaches_the_caller_and_is_acknowledged() {
+    let mut h = Harness::new(Protocol::Tcp);
+    let from_caller = tcp(caller(), 17);
+    h.stream(invite("TCP").as_bytes(), from_caller);
+    let ours = h
+        .sent()
+        .into_iter()
+        .find(|(text, _)| text.starts_with("INVITE "))
+        .unwrap()
+        .0;
+    let busy = response(&ours, "486 Busy Here", "b1", "");
+    h.stream(busy.as_bytes(), tcp(callee(), 18));
+    h.advance(Duration::from_millis(20));
+    let sent = h.sent();
+    assert!(
+        sent.iter()
+            .any(|(text, to)| text.starts_with("ACK ") && to.peer == callee()),
+        "no ACK for the 486: {sent:?}"
+    );
+    assert!(
+        sent.iter()
+            .any(|(text, to)| text.starts_with("SIP/2.0 486") && *to == from_caller),
+        "the caller heard nothing: {sent:?}"
+    );
+    assert_eq!(h.core.calls(), 0);
+}
+
+/// Found by the stream fuzzer: a callee over TCP rings, then answers
+/// nothing more. The call gives up after Timer C, as over UDP, and holds
+/// nothing afterwards: not the callee's early dialog either.
+#[test]
+fn a_callee_that_rings_then_falls_silent_over_tcp_leaves_nothing() {
+    let mut h = Harness::new(Protocol::Tcp);
+    h.stream(invite("TCP").as_bytes(), tcp(caller(), 17));
+    let ours = h
+        .sent()
+        .into_iter()
+        .find(|(text, _)| text.starts_with("INVITE "))
+        .unwrap()
+        .0;
+    let ringing = response(&ours, "180 Ringing", "b1", "");
+    h.stream(ringing.as_bytes(), tcp(callee(), 18));
+    h.advance(Duration::from_secs(3_600));
+    assert_eq!(h.core.held(), Holding::default());
+}
+
+/// Replays a finding of the `stream` fuzz target (`./run fuzz stream`) on
+/// a core set up as that target's, printing what goes in and out:
+/// `FUZZ_CASE=<file> cargo test -p sip-server --test streams
+/// replay_stream_fuzz_case -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn replay_stream_fuzz_case() {
+    let path = std::env::var("FUZZ_CASE").expect("FUZZ_CASE=<file>");
+    let data = std::fs::read(path).unwrap();
+    let mut h = Harness::with_session_timers(Protocol::Tcp, Some(Default::default()));
+    h.core.reseed(1);
+    let peers = [
+        SocketAddr::from(([192, 0, 2, 10], 40_000)),
+        SocketAddr::from(([198, 51, 100, 20], 5060)),
+    ];
+    let mut streams: [Vec<u8>; 2] = Default::default();
+    let mut connections = [1u64, 2];
+    let mut rest = &data[..];
+    while !rest.is_empty() {
+        let end = rest
+            .windows(3)
+            .position(|w| w == b"\0\0\0")
+            .unwrap_or(rest.len());
+        let (chunk, after) = rest.split_at(end);
+        rest = after.get(3..).unwrap_or_default();
+        let Some((&head, bytes)) = chunk.split_first() else {
+            continue;
+        };
+        h.advance(Duration::from_secs(u64::from(head >> 1)));
+        let side = usize::from(head & 1);
+        if bytes.is_empty() {
+            println!("<<< transport to {} failed", peers[side]);
+            h.core
+                .transport_failed(Protocol::Tcp, peers[side], h.now, &mut h.media);
+            continue;
+        }
+        streams[side].extend_from_slice(bytes);
+        let flow = Flow {
+            protocol: Protocol::Tcp,
+            peer: peers[side],
+            connection: connections[side],
+        };
+        let mut taken = 0;
+        while taken < streams[side].len() {
+            let outcome = h.stream(&streams[side][taken..], flow);
+            println!("<<< on {flow:?}: {outcome:?}");
+            match outcome {
+                Taken::Bytes(count) => {
+                    println!(
+                        "{}",
+                        String::from_utf8_lossy(&streams[side][taken..taken + count])
+                    );
+                    taken += count;
+                }
+                Taken::Incomplete => break,
+                Taken::Close => {
+                    taken = streams[side].len();
+                    connections[side] += 2;
+                }
+            }
+        }
+        streams[side].drain(..taken);
+        for (text, to) in h.sent() {
+            println!(">>> to {to:?}:\n{text}");
+        }
+        println!("held {:?}", h.core.held());
+    }
+    h.advance(Duration::from_secs(3_600));
+    for (text, to) in h.sent() {
+        println!(
+            ">>> later to {:?}: {}",
+            to.peer,
+            text.lines().next().unwrap_or("")
+        );
+    }
+    println!("held at the end {:?}", h.core.held());
+}
+
+/// A request on a stream whose Via names another port than the one
+/// it came from (a peer's own connections come from any port): every
+/// answer goes on its connection, with the Via's address beside it, for
+/// when that connection has closed (RFC 3261 18.2.2).
+#[test]
+fn answers_on_a_stream_carry_the_via_port_for_when_the_connection_closes() {
+    let mut h = Harness::new(Protocol::Tcp);
+    let from = tcp("192.0.2.10:40999".parse().unwrap(), 17);
+    let invite = invite("TCP");
+    h.stream(invite.as_bytes(), from);
+    let answers: Vec<Flow> = h
+        .sent()
+        .into_iter()
+        .filter(|(text, _)| text.starts_with("SIP/2.0 "))
+        .map(|(_, to)| to)
+        .collect();
+    assert!(!answers.is_empty());
+    for to in answers {
+        // The INVITE's Via says 192.0.2.10:40001.
+        assert_eq!(to, tcp(caller(), 17));
+    }
+    // No port in the Via: the protocol's own, 5061 for TLS.
+    let mut h = Harness::new(Protocol::Tls);
+    let flow = Flow {
+        protocol: Protocol::Tls,
+        peer: "192.0.2.10:40999".parse().unwrap(),
+        connection: 20,
+    };
+    let text = options("o1").replace(&format!("TCP {CALLER}"), "TLS 192.0.2.10");
+    h.stream(text.as_bytes(), flow);
+    let sent = h.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].1.peer, "192.0.2.10:5061".parse().unwrap());
+    assert_eq!(sent[0].1.connection, 20);
+}
+
+/// Our requests in a call to a peer that connected to us go on its
+/// connection, with its Contact's address beside it, for when that
+/// connection has closed.
+#[test]
+fn requests_to_a_caller_on_a_stream_carry_its_contact_address() {
+    let mut h = Harness::new(Protocol::Tcp);
+    let from = tcp("192.0.2.10:40999".parse().unwrap(), 17);
+    let invite = invite("TCP").replace(
+        &format!("Contact: <sip:alice@{CALLER};transport=tcp>"),
+        "Contact: <sip:alice@192.0.2.10:5080;transport=tcp>",
+    );
+    h.stream(invite.as_bytes(), from);
+    let ours = h
+        .sent()
+        .into_iter()
+        .find(|(text, _)| text.starts_with("INVITE "))
+        .unwrap()
+        .0;
+    let ok = response(&ours, "200 OK", "b1", SDP);
+    h.stream(ok.as_bytes(), tcp(callee(), 18));
+    let our_ok = h
+        .sent()
+        .into_iter()
+        .find(|(text, _)| text.starts_with("SIP/2.0 200"))
+        .unwrap()
+        .0;
+    let to_header = header(&our_ok, "To").to_owned();
+    let ack = format!(
+        "ACK sip:telesto@192.0.2.1:5070;transport=tcp SIP/2.0\r\nVia: SIP/2.0/TCP {CALLER};branch=z9hG4bKack\r\n\
+Max-Forwards: 70\r\nFrom: <sip:alice@192.0.2.10>;tag=a1\r\nTo: {to_header}\r\nCall-ID: c1@test\r\n\
+CSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
+    );
+    h.stream(ack.as_bytes(), from);
+    // The callee hangs up: our BYE to the caller.
+    let bye = format!(
+        "BYE sip:telesto@192.0.2.1:5070;transport=tcp SIP/2.0\r\nVia: SIP/2.0/TCP {CALLEE};branch=z9hG4bKbye\r\n\
+Max-Forwards: 70\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n",
+        header(&ok, "To"),
+        header(&ours, "From"),
+        header(&ours, "Call-ID"),
+    );
+    h.stream(bye.as_bytes(), tcp(callee(), 18));
+    let sent = h.sent();
+    let (_, to) = sent
+        .iter()
+        .find(|(text, _)| text.starts_with("BYE "))
+        .unwrap_or_else(|| panic!("no BYE to the caller: {sent:?}"));
+    assert_eq!(*to, tcp("192.0.2.10:5080".parse().unwrap(), 17));
+}
+
+/// Our INVITE to the route could not be delivered. The caller gets
+/// 503 with no Retry-After at once, as for a far side's 503 (RFC 3261
+/// 16.9), not 480 after Timer B; and nothing stays.
+#[test]
+fn a_route_that_cannot_be_reached_fails_the_call_at_once() {
+    let mut h = Harness::new(Protocol::Tcp);
+    let from = tcp(caller(), 17);
+    h.stream(invite("TCP").as_bytes(), from);
+    h.sent();
+    h.core
+        .transport_failed(Protocol::Tcp, callee(), h.now, &mut h.media);
+    let sent = h.sent();
+    let (busy, to) = sent
+        .iter()
+        .find(|(text, _)| text.starts_with("SIP/2.0 503"))
+        .unwrap_or_else(|| panic!("no 503 to the caller: {sent:?}"));
+    assert_eq!(*to, from);
+    assert!(!busy.contains("Retry-After"), "{busy}");
+    assert_eq!(h.core.stats().transport_failures, 1);
+    h.advance(Duration::from_secs(3_600));
+    assert_eq!(h.core.held(), Holding::default());
+}
+
+/// A failure on another peer, or on UDP, touches nothing.
+#[test]
+fn a_transport_failure_elsewhere_touches_nothing() {
+    let mut h = Harness::new(Protocol::Tcp);
+    h.stream(invite("TCP").as_bytes(), tcp(caller(), 17));
+    h.sent();
+    let other: SocketAddr = "198.51.100.21:5060".parse().unwrap();
+    h.core
+        .transport_failed(Protocol::Tcp, other, h.now, &mut h.media);
+    h.core
+        .transport_failed(Protocol::Udp, callee(), h.now, &mut h.media);
+    h.core
+        .transport_failed(Protocol::Tls, callee(), h.now, &mut h.media);
+    assert!(h.sent().is_empty());
+    assert_eq!(h.core.calls(), 1);
+    assert_eq!(h.core.stats().transport_failures, 0);
+}
+
+/// SR-6: a transport failure fails what has had no response. A callee
+/// that already answered 180 was reached; its call goes on ringing.
+#[test]
+fn a_transport_failure_leaves_a_call_that_already_rings() {
+    let mut h = Harness::new(Protocol::Tcp);
+    let from = tcp(caller(), 17);
+    h.stream(invite("TCP").as_bytes(), from);
+    let sent = h.sent();
+    let (ours, to) = sent
+        .iter()
+        .find(|(text, _)| text.starts_with("INVITE "))
+        .expect("our INVITE")
+        .clone();
+    let ringing = response(&ours, "180 Ringing", "b1", "");
+    h.stream(ringing.as_bytes(), tcp(to.peer, 18));
+    h.sent();
+    h.core
+        .transport_failed(Protocol::Tcp, callee(), h.now, &mut h.media);
+    let sent = h.sent();
+    assert!(sent.is_empty(), "{sent:?}");
+    assert_eq!(h.core.calls(), 1);
+    assert_eq!(h.core.stats().transport_failures, 0);
+    // The callee answers on a new connection, and the call is up.
+    let ok = response(&ours, "200 OK", "b1", SDP);
+    h.stream(ok.as_bytes(), tcp(to.peer, 19));
+    let sent = h.sent();
+    assert!(
+        sent.iter()
+            .any(|(text, to)| text.starts_with("SIP/2.0 200") && *to == from),
+        "{sent:?}"
+    );
+}

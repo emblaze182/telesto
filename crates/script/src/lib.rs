@@ -1,0 +1,1029 @@
+//! A module that runs a script in Lua: the script
+//! handles what happens on calls and uses what other modules offer, so a
+//! protocol on a call's media can be written in it.
+//!
+//! **A script for a call.** A script that defines `on_call(call)`
+//! has it run once for every new call, from top to bottom, and it waits
+//! where the protocol waits:
+//!
+//! ```lua
+//! function on_call(call)
+//!   if call.to.user ~= "4200" then return end   -- not ours: on as usual
+//!   local caller = call:answer()                -- the node is the far end
+//!   local tones = caller:tool("tones", { set = {1124, 1197, 1275}, tone_ms = 100 })
+//!   local id = tones:hear(5000)                 -- up to 5 s for a sequence
+//!   if not id then return call:hangup() end
+//!   tones:send("2 0 1")                         -- returns when it is sent
+//!   call:hangup()
+//! end
+//! ```
+//!
+//! | In a call's script | Does |
+//! |---|---|
+//! | `call.id`, `call.from`, `call.to` | The call's number and its parties, each with `uri`, `user` and `host` |
+//! | `call.caller` | The caller's leg |
+//! | `call:dial(target)` | For a new call: sends it on, as dialed with `call.to` or nothing, or to `"sip:user@address"`; waits for the answer and gives the callee's leg |
+//! | `call:answer()` | The node answers the call itself; gives the caller's leg, or `nil` |
+//! | `call:hangup(cause)` | Ends the call; the cause is optional: `"normal"`, `"busy"`, `"no_answer"`, `"unreachable"`, `"rejected"`, `"not_acceptable"` |
+//! | `call:sleep(ms)` | Waits |
+//! | `call:wait(ms)` | Whatever comes next: `"key", key, leg`; or `"heard", sequence, leg` from a tones tool; or `"word", text, leg, module`; or `"timeout"`. With no time it waits as long as it takes |
+//! | `call:alive()` | Whether the call is still there |
+//! | `call:set(name, value)`, `call:get(name)` | A variable of the call, which goes into its record (`vars`) |
+//! | `call:bridge(target)` | Passes a call the node answered on to `"sip:user@address"` and returns when that is over: `true` and why the callee left, or `false` and why it did not come |
+//! | `leg:tool(name, options)` | What the module of that name offers, on this leg |
+//! | `tool:word(text)`, `tool:wait(ms)` | A word to the tool's module, and its next word back or `nil` |
+//! | `tones:hear(ms)` | The next sequence heard, as `"4 7 1"`, or `nil` when the time is up |
+//! | `tones:send("9 9 2", { mix = true })` | Sends a sequence and returns when it is sent; alone on the line unless mixed |
+//!
+//! Each call's script is a Lua coroutine on the signaling core, resumed
+//! by what it waits for; no thread waits and no core is held. A call
+//! that ends takes its script with it where it waits. A call the node
+//! answered is hung up when its script ends or fails. `answer` is for
+//! the call's start, before the script has waited.
+//!
+//! **Handlers.** The script defines the functions it wants, and the
+//! module asks the core only for what they need:
+//!
+//! | Function | When |
+//! |---|---|
+//! | `on_call_started(call, from, to)` | A call started |
+//! | `on_call_answered(call, leg)` | A call was answered, by this leg; `nil` where the node answered |
+//! | `on_call_ended(call, cause)` | A call ended |
+//! | `on_key(call, leg, key, held_ms)` | A key was pressed (DTMF) |
+//! | `on_word(from, call, leg, text)` | Another module has something to say |
+//!
+//! `call` is the call's number and `leg` 0 for the caller, 1 and up for
+//! callees; either may be `nil` on a word about no call.
+//!
+//! **What a script can do.**
+//!
+//! | Function | Does |
+//! |---|---|
+//! | `word(name, call, leg, text)` | Sends a word to the module of that name, as `tones` |
+//! | `answer(call)` | In `on_call_started`: the node answers the call itself and is its far end |
+//! | `hangup(call, cause)` | Ends the call; one not answered yet is refused. The cause is optional, as for `call:hangup` |
+//! | `log(text)` | Writes a line to the node's log |
+//!
+//! So a script listens for tone sequences on a leg with
+//! `word("tones", call, 0, "listen 100 1124 1197 1275")` and is told each
+//! one in `on_word("tones", call, 0, "heard 2 0 1")`. With `answer` the
+//! script is the far end of the call: nobody else is called,
+//! and the caller is leg 0, which the script has listened to and sent to
+//! like a leg of any call.
+//!
+//! **A script cannot hurt the node.** It has Lua's `string`, `table` and
+//! `math` and nothing else: no files, no system, no loading of code. Each
+//! handler may run a limited number of steps, and the script a limited
+//! amount of memory; one that goes over ends with an error, which is
+//! logged and counted, and the next event is handled as if nothing had
+//! happened. A script runs on a signaling core and never per packet.
+//!
+//! **Not here yet:** configuration
+//! and routing by script beyond `answer`, coroutines that wait, reload, the check of the
+//! language subset, and the engine of our own.
+
+#![forbid(unsafe_code)]
+
+use mlua::{
+    Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Thread, ThreadStatus, Value,
+    VmState,
+};
+use signal::{Actions, Cause, Kind, Module, Signal, Verdict};
+use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// The name other modules reach the script by.
+pub const NAME: &str = "script";
+
+/// Steps of the Lua machine one handler may run, counted in thousands,
+/// and the memory a script may hold.
+const STEPS: u32 = 200_000;
+const MEMORY: usize = 16 << 20;
+
+/// What the script may not have of Lua's base functions: all that loads
+/// code or reaches outside.
+const TAKEN_AWAY: [&str; 6] = [
+    "load",
+    "loadstring",
+    "loadfile",
+    "dofile",
+    "require",
+    "collectgarbage",
+];
+
+/// What the script wants done.
+enum Wanted {
+    Word {
+        to: String,
+        call: Option<u64>,
+        leg: Option<usize>,
+        text: Vec<u8>,
+    },
+    Answer(u64),
+    Hangup(u64, Cause),
+    Dial(u64, String),
+    GiveUp(u64, Cause),
+    Hold(u64),
+    Route(u64),
+}
+
+impl Wanted {
+    /// Whether this says what becomes of a new call.
+    fn decides(&self, call: u64) -> bool {
+        matches!(self, Wanted::Answer(of) | Wanted::Hangup(of, _) | Wanted::Dial(of, _)
+            | Wanted::Route(of) if *of == call)
+    }
+}
+
+type Log = Rc<RefCell<Box<dyn FnMut(&str)>>>;
+
+/// What a call's script is made of, in Lua: the call, its legs and
+/// their tools as objects, whose functions that wait give the turn back
+/// to the module with what they wait for. It is run once and gives the
+/// function that makes a call's object. `coroutine` is taken from the
+/// script after it, so a script waits only this way.
+const CALLS: &str = r#"
+local yield = coroutine.yield
+local answer, hangup, word, alive, dial, giveup, route = answer, hangup, word, __alive, __dial, __giveup, __route
+local tostring = tostring
+local concat, setmetatable = table.concat, setmetatable
+
+local Call = {}; Call.__index = Call
+local Leg = {}; Leg.__index = Leg
+local Tool = {}; Tool.__index = Tool
+Leg.__tostring = function(leg) return tostring(leg.number) end
+
+-- A call's leg of this number: the same object every time, so legs
+-- can be compared.
+local function leg_of(call, number)
+  local leg = call.legs[number]
+  if not leg then
+    leg = setmetatable({ call = call, number = number }, Leg)
+    call.legs[number] = leg
+  end
+  return leg
+end
+
+local function party(uri)
+  local user, host = uri:match("^%a+:([^@;>]*)@([^;>]*)")
+  if not user then host = uri:match("^%a+:([^;>]*)") end
+  return { uri = uri, user = user or "", host = host or "" }
+end
+
+function Call:answer()
+  if not self.answered then
+    answer(self.id)
+    if not yield("answer") then return nil end
+    self.answered = true
+  end
+  return self.caller
+end
+-- Starts the call to a target and comes back at once: what becomes of
+-- the callee comes from `wait`, as "ringing", "media", "answered" and
+-- "gone".
+function Call:start(target)
+  if target ~= nil and target ~= self.to then
+    dial(self.id, type(target) == "table" and target.uri or target)
+  else
+    -- As dialed, by the node's route: said for a call that is held.
+    route(self.id)
+  end
+end
+-- Gives the callee up, the one called or the one joined.
+function Call:giveup(cause) giveup(self.id, cause) end
+function Call:dial(target, ms)
+  self:start(target)
+  local number = yield("dial", ms)
+  if number == "timeout" then
+    giveup(self.id, "no_answer")
+    return nil, "timeout"
+  end
+  return number and leg_of(self, number) or nil
+end
+function Call:hangup(cause) hangup(self.id, cause) end
+function Call:sleep(ms) yield("sleep", ms) end
+function Call:wait(ms)
+  local what, value, leg, from = yield("any", ms)
+  if leg then leg = leg_of(self, leg) end
+  if what == "word" and from == "tones" then
+    local heard = value:match("^heard (.*)$")
+    if heard then return "heard", heard, leg end
+  end
+  return what, value, leg, from
+end
+function Call:set(name, value)
+  value = tostring(value)
+  self.vars[name] = value
+  word("records", self.id, nil, "set " .. name .. " " .. value)
+end
+function Call:get(name) return self.vars[name] end
+function Call:bridge(target, ms)
+  dial(self.id, target)
+  local came, cause = yield("bridge", ms)
+  if came == "timeout" then
+    -- Given up; its end is waited for, so nothing of it is left over.
+    giveup(self.id, "no_answer")
+    yield("bridge", 5000)
+    return false, "timeout"
+  end
+  if not came then return false, cause end
+  local _, why = yield("bridge")
+  return true, why
+end
+function Call:alive() return alive(self.id) end
+
+function Tool:word(text) word(self.name, self.leg.call.id, self.leg.number, text) end
+function Tool:wait(ms) return yield("word", self.name, self.leg.number, ms) end
+
+local tones = {}
+function tones.hear(tool, ms)
+  while true do
+    local text = tool:wait(ms)
+    if not text then return nil end
+    local heard = text:match("^heard (.*)$")
+    if heard then return heard end
+  end
+end
+function tones.send(tool, what, options)
+  tool:word("send " .. ((options and options.mix) and "" or "alone ") .. what)
+  local count = 0
+  for _ in what:gmatch("%S+") do count = count + 1 end
+  yield("sleep", count * tool.tone_ms + 40)
+end
+
+function Leg:tool(name, options)
+  local tool = setmetatable({ leg = self, name = name }, Tool)
+  if name == "tones" then
+    tool.tone_ms = options.tone_ms or 100
+    tool.hear, tool.send = tones.hear, tones.send
+    tool:word("listen " .. tool.tone_ms .. " " .. concat(options.set, " "))
+  end
+  return tool
+end
+
+return function(id, from, to)
+  local call = setmetatable({ id = id, from = party(from), to = party(to), vars = {}, legs = {} }, Call)
+  call.caller = leg_of(call, 0)
+  return call
+end
+"#;
+
+/// What a call's script waits for.
+enum Wait {
+    /// The answer to the call.
+    Answer,
+    /// Its time only.
+    Sleep,
+    /// A word of this module's about this leg.
+    Word { from: String, leg: Option<usize> },
+    /// Whatever comes next: a key, a word.
+    Any,
+    /// What becomes of the callee the call is passed on to.
+    Bridge,
+    /// A callee's answer to a new call sent on.
+    Dial,
+}
+
+/// What came for a call's script while it did something else.
+enum Kept {
+    Word {
+        from: String,
+        leg: Option<usize>,
+        text: Vec<u8>,
+    },
+    Key {
+        key: u8,
+        leg: Option<usize>,
+    },
+    /// How a callee gets on: that it rings, that its audio is carried,
+    /// its answer, or its end with the cause.
+    Callee {
+        what: String,
+        cause: Option<Cause>,
+        leg: Option<usize>,
+    },
+}
+
+/// The most kept for one call's script; the oldest gives way.
+const MOST_KEPT: usize = 16;
+
+/// A call's script, where it waits.
+struct Running {
+    thread: Thread,
+    wait: Wait,
+    /// Which wait this is, so a time that is up for an older one is
+    /// told apart.
+    serial: u64,
+    /// The node answered the call for this script.
+    answered: bool,
+    kept: VecDeque<Kept>,
+}
+
+/// The module: one script on one signaling core.
+pub struct Script {
+    lua: Lua,
+    kinds: Vec<Kind>,
+    handlers: [Option<Function>; 5],
+    /// What the handler that runs has asked for.
+    words: Rc<RefCell<Vec<Wanted>>>,
+    /// Thousands of steps the handler that runs has left.
+    steps: Rc<Cell<u32>>,
+    log: Log,
+    errors: u64,
+    /// The script's `on_call`, and what makes a call's object for it.
+    on_call: Option<Function>,
+    new_call: Function,
+    /// The calls whose script waits.
+    running: HashMap<u64, Running>,
+    /// When each wait's time is up: the time, the call, the wait.
+    timers: BinaryHeap<Reverse<(Instant, u64, u64)>>,
+    serial: u64,
+    /// The time of the core's last turn.
+    now: Instant,
+    /// The calls that started with `on_call` and have not ended.
+    live: Rc<RefCell<HashSet<u64>>>,
+    /// The new calls held while their script decides where they go.
+    held: HashSet<u64>,
+}
+
+/// The handlers by name, with the kind of signal each is for.
+const HANDLERS: [(&str, Kind); 5] = [
+    ("on_call_started", Kind::CallStarted),
+    ("on_call_answered", Kind::CallAnswered),
+    ("on_call_ended", Kind::CallEnded),
+    ("on_key", Kind::Key),
+    ("on_word", Kind::Word),
+];
+
+impl Script {
+    /// Loads a script: runs its top level once, and keeps the handlers
+    /// it defined. `name` is what errors call it. Logs go to standard
+    /// error.
+    pub fn load(source: &str, name: &str) -> Result<Self, String> {
+        Self::load_with_log(
+            source,
+            name,
+            Box::new(|line| eprintln!("telesto: script: {line}")),
+        )
+    }
+
+    /// The same, with the lines the script and its errors log given to
+    /// `log`.
+    pub fn load_with_log(
+        source: &str,
+        name: &str,
+        log: Box<dyn FnMut(&str)>,
+    ) -> Result<Self, String> {
+        let problem = |error: mlua::Error| format!("{name}: {error}");
+        let lua = Lua::new_with(
+            StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::COROUTINE,
+            LuaOptions::new(),
+        )
+        .map_err(problem)?;
+        lua.set_memory_limit(MEMORY).map_err(problem)?;
+        let globals = lua.globals();
+        for taken in TAKEN_AWAY {
+            globals.set(taken, Value::Nil).map_err(problem)?;
+        }
+        let steps = Rc::new(Cell::new(STEPS / 1_000));
+        let left = steps.clone();
+        lua.set_hook(
+            HookTriggers::new().every_nth_instruction(1_000),
+            move |_, _| match left.get() {
+                0 => Err(mlua::Error::runtime("too many steps")),
+                more => {
+                    left.set(more - 1);
+                    Ok(VmState::Continue)
+                }
+            },
+        );
+        let words = Rc::new(RefCell::new(Vec::new()));
+        let wanted = words.clone();
+        let word =
+            lua
+                .create_function(
+                    move |_,
+                          (to, call, leg, text): (
+                        String,
+                        Option<i64>,
+                        Option<i64>,
+                        mlua::String,
+                    )| {
+                        wanted.borrow_mut().push(Wanted::Word {
+                            to,
+                            call: call.and_then(|call| u64::try_from(call).ok()),
+                            leg: leg.and_then(|leg| usize::try_from(leg).ok()),
+                            text: text.as_bytes().to_vec(),
+                        });
+                        Ok(())
+                    },
+                )
+                .map_err(problem)?;
+        globals.set("word", word).map_err(problem)?;
+        // A call's number that is no number of a call does nothing.
+        let wanted = words.clone();
+        let answer = lua
+            .create_function(move |_, call: i64| {
+                if let Ok(call) = u64::try_from(call) {
+                    wanted.borrow_mut().push(Wanted::Answer(call));
+                }
+                Ok(())
+            })
+            .map_err(problem)?;
+        globals.set("answer", answer).map_err(problem)?;
+        let wanted = words.clone();
+        let hangup = lua
+            .create_function(move |_, (call, cause): (i64, Option<String>)| {
+                if let Ok(call) = u64::try_from(call) {
+                    let cause = cause.as_deref().map_or(Cause::Normal, cause_named);
+                    wanted.borrow_mut().push(Wanted::Hangup(call, cause));
+                }
+                Ok(())
+            })
+            .map_err(problem)?;
+        globals.set("hangup", hangup).map_err(problem)?;
+        let log: Log = Rc::new(RefCell::new(log));
+        let sink = log.clone();
+        let say = lua
+            .create_function(move |_, text: mlua::String| {
+                (sink.borrow_mut())(&text.to_string_lossy());
+                Ok(())
+            })
+            .map_err(problem)?;
+        globals.set("log", say).map_err(problem)?;
+
+        let live = Rc::new(RefCell::new(HashSet::new()));
+        let known = live.clone();
+        let alive = lua
+            .create_function(move |_, call: i64| {
+                Ok(u64::try_from(call).is_ok_and(|call| known.borrow().contains(&call)))
+            })
+            .map_err(problem)?;
+        globals.set("__alive", alive).map_err(problem)?;
+        let wanted = words.clone();
+        let dial = lua
+            .create_function(move |_, (call, target): (i64, String)| {
+                if let Ok(call) = u64::try_from(call) {
+                    wanted.borrow_mut().push(Wanted::Dial(call, target));
+                }
+                Ok(())
+            })
+            .map_err(problem)?;
+        globals.set("__dial", dial).map_err(problem)?;
+        let wanted = words.clone();
+        let giveup = lua
+            .create_function(move |_, (call, cause): (i64, Option<String>)| {
+                if let Ok(call) = u64::try_from(call) {
+                    let cause = cause.as_deref().map_or(Cause::Normal, cause_named);
+                    wanted.borrow_mut().push(Wanted::GiveUp(call, cause));
+                }
+                Ok(())
+            })
+            .map_err(problem)?;
+        globals.set("__giveup", giveup).map_err(problem)?;
+        let wanted = words.clone();
+        let route = lua
+            .create_function(move |_, call: i64| {
+                if let Ok(call) = u64::try_from(call) {
+                    wanted.borrow_mut().push(Wanted::Route(call));
+                }
+                Ok(())
+            })
+            .map_err(problem)?;
+        globals.set("__route", route).map_err(problem)?;
+        let new_call: Function = lua
+            .load(CALLS)
+            .set_name("=call")
+            .call(())
+            .map_err(problem)?;
+        for taken in ["coroutine", "__alive", "__dial", "__giveup", "__route"] {
+            globals.set(taken, Value::Nil).map_err(problem)?;
+        }
+
+        lua.load(source).set_name(name).exec().map_err(problem)?;
+        // What the top level asked for has nowhere to go yet.
+        words.borrow_mut().clear();
+
+        let mut handlers = [const { None }; 5];
+        let mut kinds = Vec::new();
+        for (place, (handler, kind)) in HANDLERS.into_iter().enumerate() {
+            if let Ok(Some(function)) = globals.get::<Option<Function>>(handler) {
+                handlers[place] = Some(function);
+                // A word comes to the module it is for, named or not.
+                if kind != Kind::Word {
+                    kinds.push(kind);
+                }
+            }
+        }
+        let on_call = globals.get::<Option<Function>>("on_call").ok().flatten();
+        if on_call.is_some() {
+            for kind in [
+                Kind::CallStarted,
+                Kind::CallAnswered,
+                Kind::CallEnded,
+                Kind::Key,
+                Kind::CalleeAnswered,
+                Kind::CalleeEnded,
+                Kind::CalleeProgress,
+            ] {
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+        }
+        Ok(Self {
+            lua,
+            kinds,
+            handlers,
+            words,
+            steps,
+            log,
+            errors: 0,
+            on_call,
+            new_call,
+            running: HashMap::new(),
+            timers: BinaryHeap::new(),
+            serial: 0,
+            now: Instant::now(),
+            live,
+            held: HashSet::new(),
+        })
+    }
+
+    /// Handlers that ended with an error so far.
+    pub fn errors(&self) -> u64 {
+        self.errors
+    }
+
+    /// Calls whose script waits now.
+    pub fn running(&self) -> usize {
+        self.running.len()
+    }
+
+    /// Notes a handler or a call's script that ended with an error.
+    fn failed(&mut self, error: &mlua::Error) {
+        self.errors += 1;
+        let line = format!("error: {error}");
+        // The first line says what and where; the rest is the stack.
+        (self.log.borrow_mut())(line.lines().next().unwrap_or(&line));
+    }
+
+    /// What the script asked for goes to the core.
+    fn flush(&mut self, actions: &mut Actions) {
+        for wanted in self.words.borrow_mut().drain(..) {
+            // A held call whose script has said what becomes of it is
+            // held no more; the node's route is asked for only then.
+            let held = match &wanted {
+                Wanted::Answer(call)
+                | Wanted::Hangup(call, _)
+                | Wanted::Dial(call, _)
+                | Wanted::Route(call) => self.held.remove(call),
+                _ => false,
+            };
+            match wanted {
+                Wanted::Word {
+                    to,
+                    call,
+                    leg,
+                    text,
+                } => actions.word(&to, call, leg, &text),
+                Wanted::Answer(call) => actions.answer_call(call),
+                Wanted::Hangup(call, cause) => actions.end_call(call, cause),
+                Wanted::Dial(call, target) => actions.dial(call, &target),
+                Wanted::GiveUp(call, cause) => actions.end_callee(call, cause),
+                Wanted::Hold(call) => actions.hold_call(call),
+                Wanted::Route(call) if held => actions.route_call(call),
+                Wanted::Route(_) => {}
+            }
+        }
+    }
+
+    /// Starts a new call's script.
+    fn start(&mut self, signal: &Signal<'_>) -> Result<(), mlua::Error> {
+        let (Some(on_call), Some(call)) = (&self.on_call, signal.call) else {
+            return Ok(());
+        };
+        let object: Value = self.new_call.call((
+            call as i64,
+            self.lua.create_string(signal.from)?,
+            self.lua.create_string(signal.to)?,
+        ))?;
+        let thread = self.lua.create_thread(on_call.clone())?;
+        // A coroutine has its own hook: the limit on steps holds in a
+        // call's script as in a handler.
+        let left = self.steps.clone();
+        thread.set_hook(
+            HookTriggers::new().every_nth_instruction(1_000),
+            move |_, _| match left.get() {
+                0 => Err(mlua::Error::runtime("too many steps")),
+                more => {
+                    left.set(more - 1);
+                    Ok(VmState::Continue)
+                }
+            },
+        );
+        self.live.borrow_mut().insert(call);
+        self.running.insert(
+            call,
+            Running {
+                thread,
+                wait: Wait::Sleep,
+                serial: 0,
+                answered: false,
+                kept: VecDeque::new(),
+            },
+        );
+        self.run(call, MultiValue::from_vec(vec![object]));
+        // It waits and has not said what becomes of the call: the call
+        // is held until it says.
+        let mut wanted = self.words.borrow_mut();
+        if self.running.contains_key(&call) && !wanted.iter().any(|wanted| wanted.decides(call)) {
+            wanted.push(Wanted::Hold(call));
+            self.held.insert(call);
+        }
+        Ok(())
+    }
+
+    /// Gives a call's script its turn with what it waited for, until it
+    /// waits again or is over.
+    fn run(&mut self, call: u64, with: MultiValue) {
+        let Some(mut running) = self.running.remove(&call) else {
+            return;
+        };
+        let mut with = with;
+        loop {
+            self.steps.set(STEPS / 1_000);
+            let asked = running.thread.resume::<(Value, Value, Value, Value)>(with);
+            let (what, first, second, third) = match asked {
+                Ok(asked) if running.thread.status() == ThreadStatus::Resumable => asked,
+                Ok(_) => return self.over(call, running.answered),
+                Err(error) => {
+                    self.failed(&error);
+                    return self.over(call, running.answered);
+                }
+            };
+            let ms = |value: &Value| match value {
+                Value::Integer(ms) => u64::try_from(*ms).ok(),
+                Value::Number(ms) if *ms >= 0.0 => Some(*ms as u64),
+                _ => None,
+            };
+            let what = match &what {
+                Value::String(what) => what.to_string_lossy(),
+                _ => String::new(),
+            };
+            let until = match what.as_str() {
+                "answer" => {
+                    running.wait = Wait::Answer;
+                    None
+                }
+                "word" => {
+                    let from = match &first {
+                        Value::String(from) => from.to_string_lossy(),
+                        _ => String::new(),
+                    };
+                    let leg = ms(&second).map(|leg| leg as usize);
+                    // One that came meanwhile is taken at once.
+                    let kept = running.kept.iter().position(|kept| {
+                        matches!(kept, Kept::Word { from: name, leg: of, .. }
+                            if *name == from && *of == leg)
+                    });
+                    if let Some(Kept::Word { text, .. }) =
+                        kept.and_then(|at| running.kept.remove(at))
+                    {
+                        match self.lua.create_string(&text) {
+                            Ok(text) => {
+                                with = MultiValue::from_vec(vec![Value::String(text)]);
+                                continue;
+                            }
+                            Err(error) => {
+                                self.failed(&error);
+                                return self.over(call, running.answered);
+                            }
+                        }
+                    }
+                    running.wait = Wait::Word { from, leg };
+                    ms(&third)
+                }
+                "bridge" => {
+                    running.wait = Wait::Bridge;
+                    ms(&first)
+                }
+                "dial" => {
+                    running.wait = Wait::Dial;
+                    ms(&first)
+                }
+                "any" => {
+                    // The oldest that came meanwhile, whatever it is.
+                    if let Some(kept) = running.kept.pop_front() {
+                        match self.came(&kept) {
+                            Ok(came) => {
+                                with = came;
+                                continue;
+                            }
+                            Err(error) => {
+                                self.failed(&error);
+                                return self.over(call, running.answered);
+                            }
+                        }
+                    }
+                    running.wait = Wait::Any;
+                    ms(&first)
+                }
+                // A sleep, and anything unknown as a sleep of no time.
+                _ => {
+                    running.wait = Wait::Sleep;
+                    Some(ms(&first).unwrap_or(0))
+                }
+            };
+            self.serial += 1;
+            running.serial = self.serial;
+            if let Some(ms) = until {
+                let at = self.now + Duration::from_millis(ms);
+                self.timers.push(Reverse((at, call, self.serial)));
+            }
+            self.running.insert(call, running);
+            return;
+        }
+    }
+
+    /// A call's script is over: a call the node answered for it is hung
+    /// up, if the script did not.
+    fn over(&mut self, call: u64, answered: bool) {
+        let mut wanted = self.words.borrow_mut();
+        let hung_up = wanted
+            .iter()
+            .any(|wanted| matches!(wanted, Wanted::Hangup(of, _) if *of == call));
+        if answered && !hung_up && self.live.borrow().contains(&call) {
+            wanted.push(Wanted::Hangup(call, Cause::Normal));
+        }
+        // A call it held and said nothing of goes by the node's route.
+        if self.held.contains(&call) && !wanted.iter().any(|wanted| wanted.decides(call)) {
+            wanted.push(Wanted::Route(call));
+        }
+    }
+
+    /// What `call:wait` gives for something that came: its kind, its
+    /// value, its leg, and for a word the module it is from.
+    fn came(&self, kept: &Kept) -> Result<MultiValue, mlua::Error> {
+        let text = |bytes: &[u8]| self.lua.create_string(bytes).map(Value::String);
+        let of = |leg: &Option<usize>| leg.map_or(Value::Nil, |leg| Value::Integer(leg as i64));
+        Ok(MultiValue::from_vec(match kept {
+            Kept::Key { key, leg } => vec![text(b"key")?, text(&[*key])?, of(leg)],
+            Kept::Word {
+                from,
+                leg,
+                text: word,
+            } => {
+                vec![text(b"word")?, text(word)?, of(leg), text(from.as_bytes())?]
+            }
+            Kept::Callee { what, cause, leg } => {
+                let cause = match cause {
+                    Some(cause) => text(cause_name(*cause).as_bytes())?,
+                    None => Value::Nil,
+                };
+                vec![text(what.as_bytes())?, cause, of(leg)]
+            }
+        }))
+    }
+
+    /// Gives a call's script what came, if it waits for whatever comes;
+    /// else keeps it for the script.
+    fn give(&mut self, call: u64, kept: Kept) {
+        let Some(running) = self.running.get_mut(&call) else {
+            return;
+        };
+        if !matches!(running.wait, Wait::Any) {
+            if running.kept.len() == MOST_KEPT {
+                running.kept.pop_front();
+            }
+            running.kept.push_back(kept);
+            return;
+        }
+        match self.came(&kept) {
+            Ok(came) => self.run(call, came),
+            Err(error) => self.failed(&error),
+        }
+    }
+
+    /// What a signal means to the call's script, if one waits.
+    fn resume(&mut self, signal: &Signal<'_>) {
+        let Some(call) = signal.call else { return };
+        match signal.kind {
+            Kind::CallStarted => {
+                if let Err(error) = self.start(signal) {
+                    self.failed(&error);
+                }
+            }
+            Kind::CallAnswered => {
+                if let Some(running) = self.running.get_mut(&call) {
+                    if matches!(running.wait, Wait::Answer) {
+                        // By the node, as the script asked; or by a
+                        // callee, and the call is not the script's.
+                        running.answered = signal.leg.is_none();
+                        let answered = Value::Boolean(running.answered);
+                        self.run(call, MultiValue::from_vec(vec![answered]));
+                    } else if matches!(running.wait, Wait::Dial) {
+                        // The callee's leg; none where the node answered.
+                        let leg = signal
+                            .leg
+                            .map_or(Value::Nil, |leg| Value::Integer(leg as i64));
+                        self.run(call, MultiValue::from_vec(vec![leg]));
+                    } else if signal.leg.is_some() {
+                        // A callee the script started and did not wait
+                        // for.
+                        let kept = Kept::Callee {
+                            what: "answered".into(),
+                            cause: None,
+                            leg: signal.leg,
+                        };
+                        self.give(call, kept);
+                    }
+                }
+            }
+            Kind::CallEnded => {
+                self.live.borrow_mut().remove(&call);
+                self.running.remove(&call);
+                self.held.remove(&call);
+            }
+            Kind::CalleeAnswered | Kind::CalleeEnded => {
+                let waits = self
+                    .running
+                    .get(&call)
+                    .is_some_and(|running| matches!(running.wait, Wait::Bridge));
+                if !waits {
+                    // Of a callee the script started (`call:start`).
+                    let answered = signal.kind == Kind::CalleeAnswered;
+                    let kept = Kept::Callee {
+                        what: if answered { "answered" } else { "gone" }.into(),
+                        cause: signal.cause.filter(|_| !answered),
+                        leg: signal.leg,
+                    };
+                    return self.give(call, kept);
+                }
+                let came = Value::Boolean(signal.kind == Kind::CalleeAnswered);
+                let why = signal.cause.map(cause_name).unwrap_or("normal");
+                match self.lua.create_string(why) {
+                    Ok(why) => self.run(call, MultiValue::from_vec(vec![came, Value::String(why)])),
+                    Err(error) => self.failed(&error),
+                }
+            }
+            Kind::CalleeProgress => {
+                // Not the business of a script that waits in `bridge`
+                // or `dial` for the callee's answer.
+                let waits = self
+                    .running
+                    .get(&call)
+                    .is_some_and(|running| matches!(running.wait, Wait::Bridge | Wait::Dial));
+                if !waits {
+                    let kept = Kept::Callee {
+                        what: String::from_utf8_lossy(signal.body).into_owned(),
+                        cause: None,
+                        leg: signal.leg,
+                    };
+                    self.give(call, kept);
+                }
+            }
+            Kind::Word => {
+                let Some(running) = self.running.get_mut(&call) else {
+                    return;
+                };
+                let from = String::from_utf8_lossy(signal.from);
+                let waited = matches!(&running.wait, Wait::Word { from: name, leg }
+                    if *name == from && *leg == signal.leg);
+                if !waited {
+                    let kept = Kept::Word {
+                        from: from.into_owned(),
+                        leg: signal.leg,
+                        text: signal.body.to_vec(),
+                    };
+                    return self.give(call, kept);
+                }
+                match self.lua.create_string(signal.body) {
+                    Ok(text) => self.run(call, MultiValue::from_vec(vec![Value::String(text)])),
+                    Err(error) => self.failed(&error),
+                }
+            }
+            Kind::Key => {
+                if let Some(key) = signal.key {
+                    let kept = Kept::Key {
+                        key: key.key,
+                        leg: signal.leg,
+                    };
+                    self.give(call, kept);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Runs the handler for one signal, if the script has it.
+    fn handle(&mut self, signal: &Signal<'_>) -> Result<(), mlua::Error> {
+        let Some(place) = HANDLERS.iter().position(|(_, kind)| *kind == signal.kind) else {
+            return Ok(());
+        };
+        let Some(handler) = &self.handlers[place] else {
+            return Ok(());
+        };
+        self.steps.set(STEPS / 1_000);
+        let call = signal.call.map(|call| call as i64);
+        let leg = signal.leg.map(|leg| leg as i64);
+        let text = |bytes: &[u8]| self.lua.create_string(bytes);
+        match signal.kind {
+            Kind::CallStarted => handler.call::<()>((call, text(signal.from)?, text(signal.to)?)),
+            Kind::CallAnswered => handler.call::<()>((call, leg)),
+            Kind::CallEnded => handler.call::<()>((call, signal.cause.map(cause_name))),
+            Kind::Key => {
+                let Some(key) = signal.key else {
+                    return Ok(());
+                };
+                handler.call::<()>((call, leg, text(&[key.key])?, key.held_ms))
+            }
+            Kind::Word => handler.call::<()>((text(signal.from)?, call, leg, text(signal.body)?)),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Module for Script {
+    fn kinds(&self) -> &[Kind] {
+        &self.kinds
+    }
+
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn signal(&mut self, signal: &Signal<'_>, actions: &mut Actions) -> Verdict {
+        // A call that ended has no script any more when its handler runs.
+        if signal.kind == Kind::CallEnded {
+            self.resume(signal);
+        }
+        if let Err(error) = self.handle(signal) {
+            self.failed(&error);
+        }
+        if signal.kind != Kind::CallEnded {
+            self.resume(signal);
+        }
+        // What it asked for before an error is still carried out.
+        self.flush(actions);
+        Verdict::NotMine
+    }
+
+    fn poll(&mut self, now: Instant, actions: &mut Actions) {
+        self.now = now;
+        while let Some(&Reverse((at, call, serial))) = self.timers.peek() {
+            if at > now {
+                break;
+            }
+            self.timers.pop();
+            // Its wait may be over, and another begun.
+            let Some(running) = self.running.get(&call) else {
+                continue;
+            };
+            if running.serial == serial {
+                let with = match (&running.wait, self.lua.create_string("timeout")) {
+                    (Wait::Any | Wait::Bridge | Wait::Dial, Ok(timeout)) => {
+                        MultiValue::from_vec(vec![Value::String(timeout)])
+                    }
+                    _ => MultiValue::new(),
+                };
+                self.run(call, with);
+            }
+        }
+        self.flush(actions);
+    }
+}
+
+/// The cause a script names; one it cannot be the cause of is normal.
+fn cause_named(name: &str) -> Cause {
+    match name {
+        "busy" => Cause::Busy,
+        "no_answer" => Cause::NoAnswer,
+        "unreachable" => Cause::Unreachable,
+        "rejected" => Cause::Rejected,
+        "not_acceptable" => Cause::NotAcceptable,
+        _ => Cause::Normal,
+    }
+}
+
+/// A cause as a script reads it, the same word as in call records.
+fn cause_name(cause: Cause) -> &'static str {
+    match cause {
+        Cause::Normal => "normal",
+        Cause::Busy => "busy",
+        Cause::NoAnswer => "no_answer",
+        Cause::Unreachable => "unreachable",
+        Cause::Rejected => "rejected",
+        Cause::Cancelled => "cancelled",
+        Cause::NotAcceptable => "not_acceptable",
+        Cause::MediaTimeout => "media_timeout",
+        Cause::Overload => "overload",
+        Cause::Congestion => "congestion",
+        Cause::Shutdown => "shutdown",
+        Cause::Internal => "internal",
+        _ => "other",
+    }
+}

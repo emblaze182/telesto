@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# One command for everything. It all runs inside Docker, so Rust need not be
+# installed on this machine. The same commands will serve CI/CD later.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# Builds and tests run with no network and a read-only project folder.
+# Crates and the advisory database are downloaded first, by `fetch`,
+# whenever Cargo.lock has changed; downloading runs no crate code.
+in_net() { docker compose run --rm net "$@"; }
+fetch() {
+  in_net sh -c 'cargo fetch --locked && cargo deny fetch'
+  shasum Cargo.lock > .fetched-lock
+}
+in_docker() {
+  shasum -s -c .fetched-lock 2>/dev/null || fetch
+  docker compose run --rm dev "$@"
+}
+
+case "${1:-help}" in
+  test)    in_docker cargo test --workspace --all-features ;;
+  lint)    in_docker sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny --log-level error --offline check' ;;
+  fmt)     docker compose run --rm edit cargo fmt --all ;;
+  fetch)   fetch ;;
+  bench)   in_docker cargo bench --workspace --all-features ;;
+  srtp-bench) in_docker cargo bench -p srtp --all-features ;;
+  iouring) in_docker cargo run --release -p iouring-check ;;
+  relay-test) in_docker scripts/relay-sweep.sh ;;
+  batch-test) in_docker scripts/batch-sweep.sh ;;
+  relay-load) in_docker scripts/relay-load-sweep.sh ;;
+  sip-load) shift; in_docker cargo run --release -q -p sip-load -- "$@" ;;
+  sip-fuzz) shift; in_docker cargo run --release -q -p sip-fuzz -- "$@" ;;
+  fuzz)
+    # Coverage-guided: ./run fuzz parser|core|cores|stream [seconds]. The corpus
+    # and findings stay in the fuzz-out volume, at fuzz/artifacts/ in the
+    # container: findings in fuzz/artifacts/<target>/.
+    target="${2:?parser, core, cores or stream}"; seconds="${3:-60}"
+    # The parser starts from RFC 4475's messages, the core from call flows
+    # (sip-fuzz --emit-seeds fuzz/seeds/core), streams and several cores from
+    # the same flows.
+    seeds=crates/sip-server/tests/rfc4475
+    [ "$target" = core ] && seeds=fuzz/seeds/core
+    [ "$target" = stream ] && seeds=fuzz/seeds/core
+    [ "$target" = cores ] && seeds=fuzz/seeds/core
+    docker compose build -q fuzz
+    docker compose run --rm fuzz-net cargo fetch --locked --manifest-path fuzz/Cargo.toml
+    docker compose run --rm fuzz sh -c "mkdir -p fuzz/artifacts/corpus/$target fuzz/artifacts/$target && \
+      cargo fuzz run --fuzz-dir fuzz --target-dir /target/fuzz $target \
+        fuzz/artifacts/corpus/$target $seeds -- \
+        -max_total_time=$seconds -artifact_prefix=fuzz/artifacts/$target/" ;;
+  sip-hold) in_docker scripts/sip-hold-sweep.sh ;;
+  addr-test) in_docker scripts/addr-sweep.sh ;;
+  telesto)
+    # SIP on 5060 and media on 20000-20199, published from the container, so
+    # phones on the LAN can call. Pass --route and --advertise (this
+    # machine's LAN address); media ports are limited to the published range.
+    # TCP 5060 and TLS 5061 are published too, for --tcp [::]:5060 and
+    # --tls [::]:5061; certificate files must be under this folder.
+    shift
+    # Built offline; only the finished binary runs with network.
+    in_docker cargo build --release -q -p sip-server --bin telesto
+    docker compose run --rm -p 5060:5060/udp -p 5060:5060/tcp -p 5061:5061/tcp \
+      -p 20000-20199:20000-20199/udp net \
+      /target/release/telesto --ports 20000-20199 --listen 0.0.0.0:5060 "$@" ;;
+  check)   "$0" lint && "$0" test && "$0" iouring ;;
+  shell)   in_docker bash ;;
+  *)
+    cat <<'HELP'
+Usage: ./run <command>
+
+  test     Run all saved tests
+  lint     Check formatting, common mistakes, and dependencies against the
+           RustSec advisories, allowed sources and licences (cargo-deny)
+  fmt      Format the code (the only command that may change the project)
+  fetch    Download crates and the advisory database. Runs by itself when
+           Cargo.lock has changed; run it by hand for fresh advisories
+  bench    Run all benchmarks
+  iouring  Prove io_uring works in the container
+  relay-test
+           Measure media relay cost by I/O method, cores and real rates,
+           5 runs per case (REPEATS and SECONDS_PER_RUN inside the script)
+  batch-test
+           Measure batched waits on media cores and 270,000 open
+           sockets, with smooth traffic, 5 runs per case
+  relay-load
+           Load test of the media-relay crate: bridged calls on 4 cores,
+           with and without the batched wait, 5 runs per case
+  sip-load [--rate N] [--seconds N] [--hold-ms N] [--busy-hold auto|MS]
+           Load test of the signaling core over UDP: calls per second
+           through sip_server::run, core CPU per call, kernel drops
+  sip-hold
+           Which busy hold suits this machine: finds where one
+           signaling core saturates, offers more with each --busy-hold
+           (auto and fixed times), and names the best. Run it on every
+           target machine (REPEATS, HOLDS, SECONDS_PER_RUN in the script)
+  addr-test
+           IPv6 address per media leg against port per leg, one relay
+           core at real rates, 5 runs per case
+  srtp-bench
+           SRTP cost per packet on RustCrypto, with the CPU and its
+           crypto features. Run it on every target machine
+  telesto --route HOST:PORT --advertise LAN-IP [--media IP]
+           Run telesto for a real call: every call to this machine's
+           port 5060 is bridged to the route, media through the relay
+  check    Run lint, test and iouring
+  shell    Open a shell inside the build container
+HELP
+    ;;
+esac

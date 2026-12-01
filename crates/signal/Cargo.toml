@@ -1,0 +1,11 @@
+[package]
+name = "signal"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "telesto signal bus: typed signals, and the modules that consume them"
+
+[dependencies]
+audio = { workspace = true }

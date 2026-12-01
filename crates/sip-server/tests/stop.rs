@@ -1,0 +1,384 @@
+//! The telesto program on SIGTERM: it drains, ends what is left
+//! at the deadline, finishes its call records and exits.
+
+use std::net::{SocketAddr, UdpSocket};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn header<'a>(text: &'a str, name: &str) -> &'a str {
+    text.lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+        .unwrap_or_else(|| panic!("no {name} in\n{text}"))
+}
+
+/// A UDP phone that talks to telesto only.
+struct Phone {
+    socket: UdpSocket,
+    me: SocketAddr,
+}
+
+impl Phone {
+    fn new() -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let me = socket.local_addr().unwrap();
+        Self { socket, me }
+    }
+
+    fn send(&self, text: &str, to: SocketAddr) {
+        self.socket.send_to(text.as_bytes(), to).unwrap();
+    }
+
+    /// The next message starting with `start`, skipping others; `None`
+    /// after the read timeout.
+    fn expect(&self, start: &str) -> Option<String> {
+        let mut buffer = [0u8; 65_536];
+        loop {
+            let (count, _) = self.socket.recv_from(&mut buffer).ok()?;
+            let text = String::from_utf8_lossy(&buffer[..count]).into_owned();
+            if text.starts_with(start) {
+                return Some(text);
+            }
+        }
+    }
+
+    /// Our answer to `request`, with `tag` on the To if it has none.
+    fn answer(&self, request: &str, status: &str, tag: &str, body: &str, to: SocketAddr) {
+        let mut text = format!("SIP/2.0 {status}\r\n");
+        for name in ["Via", "From", "Call-ID", "CSeq"] {
+            text.push_str(&format!("{name}: {}\r\n", header(request, name)));
+        }
+        let to_header = header(request, "To");
+        if to_header.contains("tag=") {
+            text.push_str(&format!("To: {to_header}\r\n"));
+        } else {
+            text.push_str(&format!("To: {to_header};tag={tag}\r\n"));
+        }
+        text.push_str(&format!("Contact: <sip:phone@{}>\r\n", self.me));
+        if !body.is_empty() {
+            text.push_str("Content-Type: application/sdp\r\n");
+        }
+        text.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        self.send(&text, to);
+    }
+}
+
+fn sdp(port: u16) -> String {
+    format!(
+        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+m=audio {port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+    )
+}
+
+fn request(method: &str, from: &Phone, call: &str, cseq: u32, to: &str, body: &str) -> String {
+    let mut text = format!(
+        "{method} sip:4100@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP {};branch=z9hG4bK{method}{call}{cseq}\r\n\
+Max-Forwards: 70\r\nFrom: <sip:alice@{}>;tag=alice\r\nTo: {to}\r\nCall-ID: {call}\r\n\
+CSeq: {cseq} {method}\r\nContact: <sip:alice@{}>\r\n",
+        from.me, from.me, from.me
+    );
+    if !body.is_empty() {
+        text.push_str("Content-Type: application/sdp\r\n");
+    }
+    text.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    text
+}
+
+/// telesto on a free port, its route `callee`, call records in `cdr`.
+struct Node {
+    child: Child,
+    sip: SocketAddr,
+}
+
+impl Node {
+    fn start(callee: SocketAddr, cdr: &std::path::Path, ports: u16, extra: &[&str]) -> Self {
+        Self::start_with(callee, cdr, ports, extra, Stdio::null())
+    }
+
+    /// The same, with where its stderr goes.
+    fn start_with(
+        callee: SocketAddr,
+        cdr: &std::path::Path,
+        ports: u16,
+        extra: &[&str],
+        stderr: Stdio,
+    ) -> Self {
+        let port = {
+            let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let sip: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_telesto"))
+            .args(["--listen", &sip.to_string()])
+            .args(["--advertise", "127.0.0.1", "--route", &callee.to_string()])
+            .args(["--ports", &format!("{ports}-{}", ports + 19)])
+            .args(["--cdr", cdr.to_str().unwrap()])
+            .args(extra)
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        let node = Self { child, sip };
+        // Until it answers OPTIONS.
+        let probe = Phone::new();
+        probe
+            .socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            probe.send(
+                &request(
+                    "OPTIONS",
+                    &probe,
+                    "probe@test",
+                    1,
+                    "<sip:telesto@127.0.0.1>",
+                    "",
+                ),
+                sip,
+            );
+            if probe.expect("SIP/2.0 200").is_some() {
+                return node;
+            }
+            assert!(Instant::now() < deadline, "telesto did not start");
+        }
+    }
+
+    fn signal(&self, name: &str) {
+        let status = Command::new("kill")
+            .args([&format!("-{name}"), &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// The exit status once it exits within `within`, or `None`.
+    fn exited_within(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn records_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("stop-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Every finished record file's lines; panics on one left unfinished.
+fn records(dir: &std::path::Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(!name.ends_with(".part"), "{name} was left unfinished");
+        if name.ends_with(".jsonl") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            lines.extend(text.lines().map(str::to_owned));
+        }
+    }
+    lines
+}
+
+/// With no calls, SIGTERM stops telesto at once, cleanly.
+#[test]
+fn sigterm_stops_an_idle_node_at_once() {
+    let dir = records_dir("idle");
+    let callee = Phone::new();
+    let mut node = Node::start(callee.me, &dir, 37_000, &[]);
+    node.signal("TERM");
+    let status = node
+        .exited_within(Duration::from_secs(2))
+        .expect("an idle node stops at once");
+    assert!(status.success(), "{status}");
+    assert!(records(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SIGTERM with a call up: new calls get 503, and at `--drain-within`
+/// the call is ended with BYE both ways; telesto exits and its call
+/// record says why the call ended.
+#[test]
+fn sigterm_drains_ends_the_calls_left_and_finishes_the_records() {
+    let dir = records_dir("drain");
+    let callee = Phone::new();
+    let caller = Phone::new();
+    let mut node = Node::start(callee.me, &dir, 37_100, &["--drain-within", "1"]);
+    let call = "up@test";
+    let to = "<sip:4100@127.0.0.1>";
+    caller.send(
+        &request("INVITE", &caller, call, 1, to, &sdp(40_000)),
+        node.sip,
+    );
+    let incoming = callee.expect("INVITE ").expect("our INVITE to the callee");
+    callee.answer(&incoming, "200 OK", "bob", &sdp(40_002), node.sip);
+    let ok = caller.expect("SIP/2.0 200").expect("our 200 to the caller");
+    caller.send(
+        &request("ACK", &caller, call, 1, header(&ok, "To"), ""),
+        node.sip,
+    );
+    callee.expect("ACK ").expect("the callee's ACK");
+
+    node.signal("TERM");
+    std::thread::sleep(Duration::from_millis(100));
+    let late = Phone::new();
+    late.send(
+        &request("INVITE", &late, "late@test", 1, to, &sdp(40_004)),
+        node.sip,
+    );
+    let refused = late.expect("SIP/2.0 ").expect("an answer to a new call");
+    assert!(refused.starts_with("SIP/2.0 503"), "{refused}");
+
+    let bye = callee.expect("BYE ").expect("a BYE to the callee");
+    callee.answer(&bye, "200 OK", "bob", "", node.sip);
+    let bye = caller.expect("BYE ").expect("a BYE to the caller");
+    caller.answer(&bye, "200 OK", "alice", "", node.sip);
+    let status = node
+        .exited_within(Duration::from_secs(3))
+        .expect("telesto exits once its calls are ended");
+    assert!(status.success(), "{status}");
+
+    let lines = records(&dir);
+    let ended: Vec<_> = lines.iter().filter(|line| line.contains(call)).collect();
+    assert_eq!(ended.len(), 1, "{lines:?}");
+    assert!(ended[0].contains("\"shutdown\""), "{}", ended[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A second SIGTERM while draining stops telesto at once.
+#[test]
+fn a_second_sigterm_stops_at_once() {
+    let dir = records_dir("twice");
+    let callee = Phone::new();
+    let caller = Phone::new();
+    let mut node = Node::start(callee.me, &dir, 37_200, &["--drain-within", "60"]);
+    let to = "<sip:4100@127.0.0.1>";
+    caller.send(
+        &request("INVITE", &caller, "twice@test", 1, to, &sdp(40_000)),
+        node.sip,
+    );
+    let incoming = callee.expect("INVITE ").expect("our INVITE to the callee");
+    callee.answer(&incoming, "180 Ringing", "bob", "", node.sip);
+    caller.expect("SIP/2.0 180").expect("ringing");
+
+    node.signal("TERM");
+    assert!(
+        node.exited_within(Duration::from_millis(500)).is_none(),
+        "a ringing call is waited for"
+    );
+    node.signal("TERM");
+    let status = node
+        .exited_within(Duration::from_secs(2))
+        .expect("a second SIGTERM stops at once");
+    assert!(status.success(), "{status}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// While it runs, telesto says on stderr how its calls stand, every
+/// `--report` seconds, and not only when it exits.
+#[test]
+fn a_running_node_reports_its_calls() {
+    use std::io::BufRead;
+    let dir = records_dir("report");
+    let callee = Phone::new();
+    let mut node = Node::start_with(callee.me, &dir, 37_300, &["--report", "1"], Stdio::piped());
+    let stderr = node.child.stderr.take().unwrap();
+    let (lines, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = lines.send(line);
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let report = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match seen.recv_timeout(left) {
+            Ok(line) if line.starts_with("telesto: calls: ") => break line,
+            Ok(_) => {}
+            Err(_) => panic!("no report in 5 s"),
+        }
+    };
+    assert!(report.contains("0 in progress"), "{report}");
+    node.signal("TERM");
+    assert!(node.exited_within(Duration::from_secs(2)).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--script`: the program starts with a script it can load and says so,
+/// and does not start with one it cannot, saying why.
+#[test]
+fn a_script_is_loaded_at_the_start_and_a_bad_one_stops_it() {
+    use std::io::Read;
+    let dir = records_dir("script");
+    let good = dir.join("good.lua");
+    std::fs::write(
+        &good,
+        "function on_call_answered(call, leg) log('answered') end\n",
+    )
+    .unwrap();
+    let callee = Phone::new();
+    let mut node = Node::start_with(
+        callee.me,
+        &dir,
+        37_400,
+        &["--script", good.to_str().unwrap()],
+        Stdio::piped(),
+    );
+    node.signal("TERM");
+    let mut said = String::new();
+    node.child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut said)
+        .unwrap();
+    assert!(node.child.wait().unwrap().success());
+    assert!(said.contains("telesto: script "), "{said}");
+    assert!(said.contains("good.lua"), "{said}");
+
+    let bad = dir.join("bad.lua");
+    std::fs::write(&bad, "function on_call_answered(\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_telesto"))
+        .args(["--listen", "127.0.0.1:0", "--advertise", "127.0.0.1"])
+        .args(["--route", &callee.me.to_string()])
+        .args(["--script", bad.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("bad.lua"), "{said}");
+    // And one that is not there.
+    let output = Command::new(env!("CARGO_BIN_EXE_telesto"))
+        .args(["--listen", "127.0.0.1:0", "--advertise", "127.0.0.1"])
+        .args(["--route", &callee.me.to_string()])
+        .args(["--script", dir.join("none.lua").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("none.lua"));
+}

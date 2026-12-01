@@ -1,0 +1,21 @@
+[package]
+name = "session"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "telesto session layer: the leg contract, SIP offer/answer and relay setup for a call"
+
+[dependencies]
+getrandom = "0.2"
+media-relay = { path = "../media-relay" }
+sdp = { path = "../sdp" }
+srtp = { path = "../srtp" }
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "session"
+harness = false

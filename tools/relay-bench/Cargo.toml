@@ -1,0 +1,13 @@
+[package]
+name = "relay-bench"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Measures the media relay I/O path on one core: cost per packet, port per leg against a shared port"
+
+[dependencies]
+io-uring = "0.7"
+libc = "0.2"
+ring = "0.17"

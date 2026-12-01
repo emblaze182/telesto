@@ -1,0 +1,342 @@
+//! What a call leaves behind in the core once it has ended, and for how
+//! long: the bytes still allocated, counted by this test binary's own
+//! allocator, and what the core says it holds.
+//!
+//! Run with `cargo test --release -p sip-server --test memory -- --nocapture`
+//! to see the figures. The test checks that everything is given back once
+//! the timers have run out.
+
+use session::{Endpoint, Family, Media, MediaError};
+use sip_server::{Admission, Config, Core, Flow, Holding, Protocol, Signals, Transport};
+use srtp::{MasterKey, Suite};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// Counts the bytes allocated and not yet freed.
+struct Counting;
+
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        unsafe { System.dealloc(pointer, layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        LIVE.fetch_add(size as isize - layout.size() as isize, Ordering::Relaxed);
+        unsafe { System.realloc(pointer, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// The allocator counts for the whole binary, so the tests take turns.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn live() -> isize {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// A relay that keeps nothing, so what is counted is the core's.
+#[derive(Default)]
+struct NoMedia(u64);
+
+impl Media for NoMedia {
+    fn pick_core(&mut self) -> usize {
+        0
+    }
+    fn add(&mut self, _: usize, _: Family) -> Result<Endpoint, MediaError> {
+        self.0 += 1;
+        Ok(Endpoint {
+            id: self.0,
+            address: SocketAddr::from(([192, 0, 2, 1], 30_000)),
+        })
+    }
+    fn map_payload_types(&mut self, _: u64, _: &[(u8, u8)]) -> Result<(), MediaError> {
+        Ok(())
+    }
+    fn set_srtp(
+        &mut self,
+        _: u64,
+        _: Option<(Suite, MasterKey, MasterKey)>,
+    ) -> Result<(), MediaError> {
+        Ok(())
+    }
+    fn set_clock_rate(&mut self, _: u64, _: u32) -> Result<(), MediaError> {
+        Ok(())
+    }
+    fn set_rtcp(&mut self, _: u64, _: bool) -> Result<(), MediaError> {
+        Ok(())
+    }
+    fn bridge(&mut self, _: u64, _: u64) -> Result<(), MediaError> {
+        Ok(())
+    }
+    fn remove(&mut self, _: u64) {}
+    fn new_key(&mut self) -> Result<MasterKey, MediaError> {
+        Ok(MasterKey::from_bytes(&[9; 30]))
+    }
+}
+
+#[derive(Default)]
+struct Capture(Vec<(String, SocketAddr)>);
+
+impl Transport for Capture {
+    fn send(&mut self, bytes: &[u8], to: Flow) {
+        let to = to.peer;
+        self.0
+            .push((String::from_utf8_lossy(bytes).into_owned(), to));
+    }
+}
+
+const CALLER: &str = "192.0.2.10:5060";
+const CALLEE: &str = "198.51.100.20:5060";
+
+const SDP: &str = "v=0\r\no=a 1 1 IN IP4 192.0.2.10\r\ns=-\r\nc=IN IP4 192.0.2.10\r\nt=0 0\r\n\
+m=audio 40000 RTP/AVP 111 0 101\r\na=rtpmap:111 opus/48000/2\r\n\
+a=rtpmap:101 telephone-event/48000\r\na=rtcp-mux\r\n";
+
+fn header<'a>(text: &'a str, name: &str) -> &'a str {
+    text.split("\r\n")
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+        .unwrap_or_else(|| panic!("no {name} in {text}"))
+}
+
+/// The callee's answer to one of our requests.
+fn answer(request: &str, status: &str, body: &str) -> String {
+    let mut text = format!("SIP/2.0 {status}\r\n");
+    for name in ["Via", "From", "Call-ID", "CSeq"] {
+        text.push_str(&format!("{name}: {}\r\n", header(request, name)));
+    }
+    let to = header(request, "To");
+    if to.contains("tag=") {
+        text.push_str(&format!("To: {to}\r\n"));
+    } else {
+        text.push_str(&format!("To: {to};tag=b1\r\n"));
+    }
+    text.push_str(&format!("Contact: <sip:peer@{CALLEE}>\r\n"));
+    if !body.is_empty() {
+        text.push_str("Content-Type: application/sdp\r\n");
+    }
+    text.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    text
+}
+
+struct Bench {
+    core: Core<Capture>,
+    media: NoMedia,
+    now: Instant,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let now = Instant::now();
+        let core = Core::new(
+            Config {
+                port: 5060,
+                advertise_v4: Some("192.0.2.1".parse().unwrap()),
+                advertise_v6: None,
+                route: CALLEE.parse().unwrap(),
+                route_protocol: Protocol::Udp,
+                tcp_port: 5060,
+                tls_port: 5061,
+                timers: Default::default(),
+                session_timers: None,
+                timer_c: sip_server::TIMER_C,
+                core: 0,
+                signals: Signals::default(),
+                admission: Admission::default(),
+            },
+            Capture::default(),
+            now,
+        );
+        Self {
+            core,
+            media: NoMedia::default(),
+            now,
+        }
+    }
+
+    fn receive(&mut self, text: &str, from: &str) -> Vec<(String, SocketAddr)> {
+        self.core.receive(
+            text.as_bytes(),
+            from.parse().unwrap(),
+            self.now,
+            &mut self.media,
+        );
+        std::mem::take(&mut self.core.transport().0)
+    }
+
+    fn find(sent: &[(String, SocketAddr)], start: &str, to: &str) -> String {
+        let to: SocketAddr = to.parse().unwrap();
+        sent.iter()
+            .find(|(text, at)| text.starts_with(start) && *at == to)
+            .unwrap_or_else(|| panic!("no {start} to {to}: {sent:?}"))
+            .0
+            .clone()
+    }
+
+    /// One whole call: INVITE, answer, ACK, the caller's BYE and the
+    /// callee's answer to ours.
+    fn call(&mut self, n: usize) {
+        let invite = format!(
+            "INVITE sip:4100@192.0.2.1 SIP/2.0\r\nVia: SIP/2.0/UDP {CALLER};branch=z9hG4bKi{n}\r\n\
+Max-Forwards: 70\r\nFrom: <sip:alice@192.0.2.10>;tag=a{n}\r\nTo: <sip:4100@192.0.2.1>\r\n\
+Call-ID: m{n}@memory\r\nCSeq: 1 INVITE\r\nContact: <sip:alice@{CALLER}>\r\n\
+Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{SDP}",
+            SDP.len()
+        );
+        let sent = self.receive(&invite, CALLER);
+        let ours = Self::find(&sent, "INVITE ", CALLEE);
+        let sent = self.receive(&answer(&ours, "200 OK", SDP), CALLEE);
+        let ok = Self::find(&sent, "SIP/2.0 200", CALLER);
+        let to = header(&ok, "To").to_string();
+        let in_dialog = |method: &str, cseq: u32, branch: &str| {
+            format!(
+                "{method} sip:telesto@192.0.2.1:5060 SIP/2.0\r\nVia: SIP/2.0/UDP {CALLER};branch=z9hG4bK{branch}{n}\r\n\
+Max-Forwards: 70\r\nFrom: <sip:alice@192.0.2.10>;tag=a{n}\r\nTo: {to}\r\nCall-ID: m{n}@memory\r\n\
+CSeq: {cseq} {method}\r\nContent-Length: 0\r\n\r\n"
+            )
+        };
+        self.receive(&in_dialog("ACK", 1, "k"), CALLER);
+        let sent = self.receive(&in_dialog("BYE", 2, "b"), CALLER);
+        let bye = Self::find(&sent, "BYE ", CALLEE);
+        self.receive(&answer(&bye, "200 OK", ""), CALLEE);
+    }
+
+    /// Moves the clock on, firing timers on the way.
+    fn advance(&mut self, by: Duration) {
+        let end = self.now + by;
+        while let Some(due) = self.core.next_timer().filter(|due| *due <= end) {
+            self.now = due.max(self.now);
+            self.core.timers(self.now, &mut self.media);
+            self.core.transport().0.clear();
+        }
+        self.now = end;
+    }
+}
+
+#[test]
+fn what_an_ended_call_leaves_behind_and_for_how_long() {
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    const CALLS: usize = 5_000;
+    let mut bench = Bench::new();
+    // One call first, so maps and buffers that grow once are grown.
+    bench.call(usize::MAX);
+    bench.advance(Duration::from_secs(120));
+    let base = live();
+
+    for n in 0..CALLS {
+        bench.call(n);
+    }
+    assert_eq!(bench.core.calls(), 0, "every call has ended");
+    let mut rows = vec![(0u64, live() - base, bench.core.held())];
+    for at in [1u64, 5, 10, 31, 33, 40, 64, 70, 120, 180, 182, 200] {
+        let since = rows.last().map_or(0, |row| row.0);
+        bench.advance(Duration::from_secs(at - since));
+        rows.push((at, live() - base, bench.core.held()));
+    }
+    println!("{CALLS} calls ended at 0 s; bytes still allocated by the core, per call:");
+    for (at, bytes, held) in &rows {
+        println!(
+            "  {at:>4} s: {:>6} bytes per call; transactions {}, dialogs {}, maps {}, timers {}",
+            bytes / CALLS as isize,
+            held.transactions,
+            held.dialogs,
+            held.maps,
+            held.timers
+        );
+    }
+    // What the transactions that wait 32 s hold: the bytes given back when
+    // Timers L, M and J run out.
+    let at = |seconds: u64| rows.iter().find(|row| row.0 == seconds).unwrap().1;
+    let held_32_s = (at(10) - at(33)) / CALLS as isize;
+    println!("  held from 5 s to 32 s: {held_32_s} bytes per call");
+    assert!(held_32_s < 500, "{held_32_s} bytes a call held for 32 s");
+    // An answered call's Timer C does not wait its full 181 s in the
+    // timer queues: it is set for at most 64*T1 and set again only for a
+    // callee still ringing.
+    let timers_at_64_s = rows.iter().find(|row| row.0 == 64).unwrap().2.timers;
+    assert_eq!(timers_at_64_s, 0, "timers left 64 s after the calls ended");
+    let (_, after_first, held) = *rows.last().unwrap();
+    assert_eq!(held, Holding::default());
+
+    // The same again: maps and queues that grew for the first batch have
+    // the room already, so what stays after this one is what a call leaks.
+    for n in CALLS..2 * CALLS {
+        bench.call(n);
+    }
+    bench.advance(Duration::from_secs(200));
+    let after_second = live() - base;
+    println!(
+        "  after a second batch and 200 s: {} bytes per call above the first",
+        (after_second - after_first) / CALLS as isize
+    );
+    assert_eq!(bench.core.held(), Holding::default());
+    assert!(
+        after_second - after_first < 10 * CALLS as isize,
+        "{} bytes a call stay for good",
+        (after_second - after_first) / CALLS as isize
+    );
+}
+
+/// The core at a steady rate for longer than Timer C, as a node runs: the
+/// most bytes it holds at once, sampled every simulated second. Printed;
+/// run with `-- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn what_the_core_holds_at_a_steady_rate() {
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // `MEMORY_RATE` sets the calls a second.
+    let rate: usize = std::env::var("MEMORY_RATE")
+        .ok()
+        .and_then(|rate| rate.parse().ok())
+        .unwrap_or(2_000);
+    const SECONDS: usize = 240;
+    let mut bench = Bench::new();
+    bench.call(usize::MAX);
+    bench.advance(Duration::from_secs(200));
+    let base = live();
+    let mut peak = 0;
+    let mut peak_timers = 0;
+    for second in 0..SECONDS {
+        for n in 0..rate {
+            bench.call(second * rate + n);
+        }
+        bench.advance(Duration::from_secs(1));
+        peak = peak.max(live() - base);
+        peak_timers = peak_timers.max(bench.core.held().timers);
+        if (second + 1) % 30 == 0 {
+            println!(
+                "  {:>3} s: {} MB held, {} timers, {} transactions",
+                second + 1,
+                (live() - base) / 1_000_000,
+                bench.core.held().timers,
+                bench.core.held().transactions
+            );
+        }
+    }
+    println!(
+        "{rate} calls a second for {SECONDS} s: at most {} MB held, {} timers; {} bytes per call a second",
+        peak / 1_000_000,
+        peak_timers,
+        peak / rate as isize
+    );
+}
