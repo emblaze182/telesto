@@ -19,6 +19,88 @@ The name is that of a small moon of Saturn.
 
 > **Status: work in progress, nowhere near a release.** Parts are missing, interfaces and options change without notice, and nothing here has run in production. Do not put it in front of real calls. It is published to be read, tried and measured.
 
+## How it is built
+
+### Where it sits
+
+```mermaid
+flowchart LR
+    caller["caller<br/>phone, switch or trunk"]
+    callee["callee<br/>phone, switch or trunk"]
+    subgraph t["telesto"]
+        sig["signalling cores"]
+        med["media cores"]
+        sig -->|"opens ports, sets keys and codecs"| med
+    end
+    caller <-->|"SIP: UDP, TCP, TLS"| sig
+    sig <-->|"SIP: UDP, TCP, TLS"| callee
+    caller <-->|"RTP or SRTP"| med
+    med <-->|"RTP or SRTP"| callee
+```
+
+telesto is a back-to-back server. Each side of a call has its own dialog, its own media port and, with SRTP, its own keys. Nothing of one side's signalling reaches the other as it is.
+
+### Inside
+
+```mermaid
+flowchart TB
+    net(["one set of ports:<br/>UDP, TCP and TLS"])
+    subgraph sc["Signalling cores, one thread each"]
+        direction TB
+        p["SIP parser"] --> tr["transactions"] --> dl["dialogs"] --> cl["calls and legs"]
+        cl --> bus{{"signal bus"}}
+        bus --> lua["Lua script"]
+        bus --> cdr["call records"]
+        bus --> tn["tones and other modules"]
+    end
+    subgraph mc["Media cores, one worker each"]
+        direction TB
+        rl["relay: latch, rewrite, RTCP"]
+        sr["SRTP per leg"]
+        tc["transcode: G.711, G.722, Opus"]
+        tap["taps: hear and send in a call"]
+    end
+    net --> p
+    cl -->|"commands"| rl
+    rl -->|"events: timeouts, keys, what was heard"| cl
+    net <--> rl
+    rl --- sr
+    rl --- tc
+    rl --- tap
+```
+
+- **Layers you can read one at a time.** A message goes through the parser, the transaction layer, the dialog layer and the call logic. Each is its own crate with its own tests and benchmarks, and none reaches around another.
+- **A call lives on one signalling core.** All cores share the same ports. The kernel spreads new calls over them, and a message that lands on the wrong core is handed to the right one. A call's state is never shared, so nothing on its path is locked.
+- **Media never waits for signalling.** A media core does nothing but packets: it finds the leg by its port, checks the source, rewrites the header and sends. It learns what to do from commands and reports back with events.
+- **Relay first, transcode only when needed.** When both sides share a codec, packets pass without being decoded. Only when they share none does a leg get a transcode stage, between G.711, G.722 and Opus, through linear audio as the common form.
+- **Modules talk over a bus.** Scripts, call records and tone detection are modules. They are told what happens on calls and say what should happen, without touching the SIP layers. A module that hears a call's audio does so through a tap on the media core.
+- **Scripts are coroutines.** A call's Lua script stops where it waits and is resumed by the event it waits for, on its signalling core. No thread is held, and a script can do nothing but what the call object offers.
+
+### A call, step by step
+
+```mermaid
+sequenceDiagram
+    participant A as caller
+    participant T as telesto
+    participant L as Lua script
+    participant B as callee
+    A->>T: INVITE with its codecs
+    T-->>A: 100 Trying
+    T->>L: on_call(call)
+    L->>T: call:dial(target, 15000)
+    T->>B: INVITE, the caller's codecs first, then what could be transcoded
+    B-->>T: 180 Ringing
+    T-->>A: 180 Ringing (signalling only: the caller's phone rings itself)
+    B-->>T: 200 OK
+    T-->>A: 200 OK
+    A->>T: ACK
+    T->>B: ACK
+    Note over A,B: media through the media cores, relayed or transcoded
+    B->>T: BYE
+    T->>A: BYE
+    Note over T: a call record is written
+```
+
 ## Results
 
 Measured on an Apple M4 Max (arm64, Linux in Docker), over loopback, with the commands named. Loopback is not a network: these figures show what the code costs, not what a deployment will carry.
