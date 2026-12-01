@@ -22,14 +22,16 @@
 //! |---|---|
 //! | `call.id`, `call.from`, `call.to` | The call's number and its parties, each with `uri`, `user` and `host` |
 //! | `call.caller` | The caller's leg |
-//! | `call:dial(target)` | For a new call: sends it on, as dialed with `call.to` or nothing, or to `"sip:user@address"`; waits for the answer and gives the callee's leg |
+//! | `call:dial(target, ms)` | For a new call: sends it on, as dialed with `call.to` or nothing, or to `"sip:user@address"`; waits for the answer and gives the callee's leg. With a time, `nil, "timeout"` when it is up, and the callee is given up |
+//! | `call:start(target)` | Starts the call to a target and comes back at once; what becomes of the callee comes from `call:wait` |
+//! | `call:giveup(cause)` | Gives the callee up, the one called or the one joined |
 //! | `call:answer()` | The node answers the call itself; gives the caller's leg, or `nil` |
 //! | `call:hangup(cause)` | Ends the call; the cause is optional: `"normal"`, `"busy"`, `"no_answer"`, `"unreachable"`, `"rejected"`, `"not_acceptable"` |
 //! | `call:sleep(ms)` | Waits |
-//! | `call:wait(ms)` | Whatever comes next: `"key", key, leg`; or `"heard", sequence, leg` from a tones tool; or `"word", text, leg, module`; or `"timeout"`. With no time it waits as long as it takes |
+//! | `call:wait(ms)` | Whatever comes next: `"key", key, leg`; or `"heard", sequence, leg` from a tones tool; or `"word", text, leg, module`; or of a callee `"ringing", nil, leg`, `"media", nil, leg`, `"answered", nil, leg` and `"gone", cause, leg`; or `"timeout"`. With no time it waits as long as it takes |
 //! | `call:alive()` | Whether the call is still there |
 //! | `call:set(name, value)`, `call:get(name)` | A variable of the call, which goes into its record (`vars`) |
-//! | `call:bridge(target)` | Passes a call the node answered on to `"sip:user@address"` and returns when that is over: `true` and why the callee left, or `false` and why it did not come |
+//! | `call:bridge(target, ms)` | Passes a call the node answered on to `"sip:user@address"` and returns when that is over: `true` and why the callee left, or `false` and why it did not come, `"timeout"` when the time for its answer is up |
 //! | `leg:tool(name, options)` | What the module of that name offers, on this leg |
 //! | `tool:word(text)`, `tool:wait(ms)` | A word to the tool's module, and its next word back or `nil` |
 //! | `tones:hear(ms)` | The next sequence heard, as `"4 7 1"`, or `nil` when the time is up |
@@ -38,8 +40,17 @@
 //! Each call's script is a Lua coroutine on the signaling core, resumed
 //! by what it waits for; no thread waits and no core is held. A call
 //! that ends takes its script with it where it waits. A call the node
-//! answered is hung up when its script ends or fails. `answer` is for
-//! the call's start, before the script has waited.
+//! answered is hung up when its script ends or fails.
+//!
+//! **A new call is held while its script decides.** A script that waits
+//! before it has said what becomes of its call (`dial`, `start`,
+//! `answer`, `hangup`) holds the call: the caller has only its 100.
+//! After `HOLD_LIMIT` of the core, or when the script ends or fails
+//! without saying, the call goes by the node's route.
+//!
+//! **Ringing is told, never played.** A callee's ringing is `"ringing"`
+//! from `wait` and nothing is sent in its place; a callee's audio before
+//! its answer is carried to the caller and told as `"media"`.
 //!
 //! **Handlers.** The script defines the functions it wants, and the
 //! module asks the core only for what they need:
@@ -78,8 +89,8 @@
 //! logged and counted, and the next event is handled as if nothing had
 //! happened. A script runs on a signaling core and never per packet.
 //!
-//! **Not here yet:** configuration
-//! and routing by script beyond `answer`, coroutines that wait, reload, the check of the
+//! **Not here yet:** configuration by script, a list of targets tried
+//! at once, a tone at a script's command, reload, the check of the
 //! language subset, and the engine of our own.
 
 #![forbid(unsafe_code)]
