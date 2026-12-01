@@ -425,6 +425,62 @@ fn an_unauthenticated_packet_cannot_latch() {
     );
 }
 
+/// A leg's keys set again as they are, as when a second answer follows
+/// early media, go on with the state they have: what was received before
+/// is still known, so it cannot be replayed, and our counters toward the
+/// leg do not start afresh under the same key. A key that changed starts
+/// new state, for its direction alone.
+#[test]
+fn the_same_srtp_keys_set_again_keep_their_state() {
+    let mut pair = Pair::new();
+    pair.table.set_srtp(
+        pair.a,
+        Some(Box::new(LegSrtp::new(SUITE, &key(1), &key(2)))),
+    );
+    let mut device_a = srtp::Sender::<srtp::DefaultBackend>::new(SUITE, &key(1));
+    let genuine = protected(&mut device_a, packet(0, 3, 480, 0x1111));
+    let (decision, _) = pair.send_with_room(pair.a, A_DEVICE, &genuine, 0);
+    assert!(!matches!(decision, Decision::Drop(DropReason::Srtp(_))));
+
+    // The same keys again: the packet seen before is still a replay.
+    pair.table.set_srtp(
+        pair.a,
+        Some(Box::new(LegSrtp::new(SUITE, &key(1), &key(2)))),
+    );
+    let (decision, _) = pair.send_with_room(pair.a, A_DEVICE, &genuine, 20);
+    assert_eq!(
+        decision,
+        Decision::Drop(DropReason::Srtp(srtp::Error::Replay))
+    );
+
+    // Our key toward the leg changed, the leg's did not: what it sent
+    // before is still a replay.
+    pair.table.set_srtp(
+        pair.a,
+        Some(Box::new(LegSrtp::new(SUITE, &key(1), &key(7)))),
+    );
+    let (decision, _) = pair.send_with_room(pair.a, A_DEVICE, &genuine, 40);
+    assert_eq!(
+        decision,
+        Decision::Drop(DropReason::Srtp(srtp::Error::Replay))
+    );
+
+    // The leg's key changed: new state, and its old key is refused.
+    pair.table.set_srtp(
+        pair.a,
+        Some(Box::new(LegSrtp::new(SUITE, &key(5), &key(7)))),
+    );
+    let (decision, _) = pair.send_with_room(pair.a, A_DEVICE, &genuine, 60);
+    assert_eq!(
+        decision,
+        Decision::Drop(DropReason::Srtp(srtp::Error::Authentication))
+    );
+    let mut rekeyed = srtp::Sender::<srtp::DefaultBackend>::new(SUITE, &key(5));
+    let fresh = protected(&mut rekeyed, packet(0, 3, 480, 0x1111));
+    let (decision, _) = pair.send_with_room(pair.a, A_DEVICE, &fresh, 80);
+    assert!(!matches!(decision, Decision::Drop(DropReason::Srtp(_))));
+}
+
 #[test]
 fn an_srtp_leg_bridges_to_a_plain_rtp_leg() {
     let mut pair = Pair::new();

@@ -15,6 +15,11 @@ use std::net::SocketAddr;
 /// SRTP for one leg: what the remote side sends us, and what we send it. Each
 /// leg has its own keys.
 pub struct LegSrtp {
+    suite: Suite,
+    /// The keys the state below was made from, so that the same key set
+    /// again is known and its state kept (`Table::set_srtp`).
+    inbound: MasterKey,
+    outbound: MasterKey,
     receiver: srtp::Receiver<DefaultBackend>,
     sender: srtp::Sender<DefaultBackend>,
 }
@@ -25,6 +30,9 @@ impl LegSrtp {
     /// so callers do it off the media core.
     pub fn new(suite: Suite, inbound: &MasterKey, outbound: &MasterKey) -> Self {
         Self {
+            suite,
+            inbound: *inbound,
+            outbound: *outbound,
             receiver: srtp::Receiver::new(suite, inbound),
             sender: srtp::Sender::new(suite, outbound),
         }
@@ -465,10 +473,25 @@ impl Table {
         }
     }
 
-    /// Turns SRTP on for a leg, or off with `None`. New keys, as from a
-    /// re-INVITE, start new SRTP state.
+    /// Turns SRTP on for a leg, or off with `None`. A new key, as from a
+    /// re-INVITE, starts new SRTP state for its direction. A key that is
+    /// the one in use goes on with the state it has: its counters must
+    /// never start afresh (RFC 3711 9.1), and what was received under it
+    /// stays known, so it cannot be replayed. Keys are set again as they
+    /// are when a second answer follows early media.
     pub fn set_srtp(&mut self, slot: usize, srtp: Option<Box<LegSrtp>>) {
         if let Some(leg) = self.slots.get_mut(slot).and_then(Option::as_mut) {
+            let mut srtp = srtp;
+            if let (Some(old), Some(new)) = (leg.srtp.as_mut(), srtp.as_mut()) {
+                if old.suite == new.suite {
+                    if old.inbound == new.inbound {
+                        std::mem::swap(&mut old.receiver, &mut new.receiver);
+                    }
+                    if old.outbound == new.outbound {
+                        std::mem::swap(&mut old.sender, &mut new.sender);
+                    }
+                }
+            }
             leg.srtp = srtp;
         }
     }
