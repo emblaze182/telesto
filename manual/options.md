@@ -1,6 +1,16 @@
-# telesto options
+# Options
 
-[Back to the SIP server manual](README.md)
+[Back to the manual](README.md)
+
+Every option of the `telesto` program. Only `--route` and `--advertise`
+are required.
+
+```sh
+telesto --route 192.0.2.50:5060 --advertise 192.0.2.10 \
+        --sip-cores 2 --media-cores 4 \
+        --cdr /var/lib/telesto/cdr --node edge1 \
+        --script /etc/telesto/calls.lua
+```
 
 ## Addresses and route
 
@@ -43,9 +53,13 @@ mutual: both sides show a certificate. It needs all three of
 |---|---|---|
 | `--timer-c SECONDS` | `181` | How long a callee may ring with no final answer. Then it is cancelled and the caller gets 480 |
 | `--info-unclaimed 501\|200` | `501` | The answer to an INFO outside a bridge that nothing takes. `200` for devices that treat an error as a fault |
+| `--script FILE` | off | A Lua script that decides what happens to calls. See [Scripting](scripting.md) |
 
 INFO and MESSAGE inside a bridge are passed to the other leg, and its
 answer goes back.
+
+A script that cannot be loaded stops the start. Each signalling core
+runs the script for itself.
 
 ## Admission
 

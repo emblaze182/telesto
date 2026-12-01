@@ -1,6 +1,6 @@
 # Operations
 
-[Back to the SIP server manual](README.md)
+[Back to the manual](README.md)
 
 ## What it reports while it runs
 
@@ -48,7 +48,8 @@ Three kinds of record, format version 1:
  "duration_ms":62500,"billsec_ms":60000,
  "caller":"sip:…","dialed":"sip:…",
  "caller_call_id":"…","callee_call_id":"…",
- "ended_by":"caller","cause":"normal","q850":16,"sip_code":200}
+ "ended_by":"caller","cause":"normal","q850":16,"sip_code":200,
+ "vars":{"queue":"service"}}
 {"v":1,"type":"refused","node":"n1","core":0,"time":"…","caller":"sip:…",
  "dialed":"sip:…","caller_call_id":"…","cause":"congestion","q850":42,
  "sip_code":503}
@@ -66,8 +67,47 @@ Three kinds of record, format version 1:
 - A call refused before it became a call gets a `refused` record, at
   most 100 a second per core. The rest of that second are counted in one
   `refused_omitted` line, so a storm cannot fill the disk.
+- `vars` holds what a script set with `call:set(name, value)`. It is
+  left out when there is none.
 - A new field may be added to a version. Readers should ignore fields
   they do not know.
+
+### Reading the records
+
+Each line is one JSON object, so any tool that reads JSON Lines can use
+the files as they are. Two things make collecting them safe:
+
+- **Take only `.jsonl` files.** A `.part` file is still being written.
+- **A finished file never changes.** It can be moved or deleted as soon
+  as it is collected.
+
+## The report line
+
+```
+telesto: calls: 12 in progress; 3480 started, 3391 answered, 3468 ended,
+0 refused as busy, 2 refused for media; 5 bad messages
+```
+
+| Count | What it means |
+|---|---|
+| in progress | Calls started and not yet ended |
+| started, answered, ended | Calls since the start |
+| refused as busy | New calls answered with 503 because the core was busy or draining |
+| refused for media | Calls answered with 503 because the media side was out of ports or queue space |
+| bad messages | Messages that could not be read as SIP |
+
+A steady rise of "refused as busy" means the server needs more cores,
+or the load needs spreading. A rise of "bad messages" is usually a scan
+from the Internet, or a peer with a fault.
+
+## Scripts
+
+- **At start,** a line names the script that was loaded. A script that
+  cannot be loaded stops the start, with the error.
+- **While running,** an error in a script is written to stderr. The call it happened on is treated as the
+  [scripting page](scripting.md#when-a-script-goes-wrong) describes,
+  and the next event is handled normally.
+- **`log(text)`** in a script writes a line to stderr.
 
 ## Stopping
 
@@ -92,4 +132,7 @@ Three kinds of record, format version 1:
 | 503 under load | The core is busy: the kernel dropped datagrams, or `--max-setup` is reached. Check the "lost so far" lines and the receive buffer warning at start |
 | A warning about the receive buffer at start | The kernel limits the buffer. Give `CAP_NET_ADMIN`, or raise `net.core.rmem_max` |
 | Calls fail when the server has run for a while | The media port range may be overlapping the kernel's automatic ports, so other programs take them |
+| A caller hears nothing while the callee rings | That is the rule: a 180 is signalling only, and the caller's phone must ring by itself. Audio before the answer needs a 183 with SDP from the callee |
+| A call waits for 30 seconds and then goes to the route | Its script waited without deciding. Say `call:dial()`, `call:answer()` or `call:hangup()` first |
+| A script's counter is too low | Each signalling core runs its own copy of the script. Keep such values in the call, or run one signalling core |
 | A TLS peer is refused | It shows no certificate, or one that does not lead to `--tls-ca`, or the route's certificate does not name `--route-name` |

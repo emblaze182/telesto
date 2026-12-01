@@ -1,8 +1,59 @@
 # telesto
 
-A SIP server that bridges calls, written from scratch in Rust. It takes a call from one side, places it to the other and carries the media between them, with its own SIP stack, media relay and SRTP.
+A SIP server that bridges calls, written from scratch in Rust: its own SIP stack from the parser up, its own media relay, SRTP and Opus codec, and calls you steer with a few lines of Lua.
+
+```lua
+function on_call(call)
+  if call:dial("sip:desk@192.0.2.30", 15000) then return end     -- 15 s to answer
+  if call:dial("sip:backup@192.0.2.31", 15000) then return end
+  call:hangup("no_answer")
+end
+```
+
+- **One program, no database.** No SIP library, no external media server and nothing to install beside it.
+- **Built for cores.** A call is handled whole by one signalling core and its media by one media core. Nothing is locked on the path of a packet.
+- **Honest under overload.** A busy core answers new calls with 503 and Retry-After at once, before doing any work on them. Calls in progress are never refused.
+- **Safe scripts.** A script waits without holding a thread, cannot reach files or the system, and cannot lose a call by failing.
 
 The name is that of a small moon of Saturn.
+
+> **Status: work in progress, nowhere near a release.** Parts are missing, interfaces and options change without notice, and nothing here has run in production. Do not put it in front of real calls. It is published to be read, tried and measured.
+
+## Results
+
+Measured on an Apple M4 Max (arm64, Linux in Docker), over loopback, with the commands named. Loopback is not a network: these figures show what the code costs, not what a deployment will carry.
+
+**Signalling** (`./run sip-load`): complete calls with INVITE, 180, 200, ACK, BYE and 200, on both sides of the server.
+
+| Calls a second | Signalling cores | Completed | Core busy | CPU per call |
+|---|---|---|---|---|
+| 1,000 | 1 | all | 7 % | 70 to 82 µs |
+| 4,000 | 1 | all | 16 % | 45 µs |
+| 8,000 | 1 | all | 31 % | 42 µs |
+| 16,000 | 1 | all | 74 % | 51 µs |
+| 20,000 | 4 | all | 40 to 59 % each | 100 µs |
+
+At 1,000 calls a second, TCP, TLS and writing call records each cost about the same per call as plain UDP (74 to 80 µs). Four cores cost more per call than one. At 40,000 calls a second on four cores the run was not valid: the server refused 29 % of the calls with 503, as it is built to, and completed the rest.
+
+**Media relay** (`./run relay-load`): bridged calls on four media cores, every leg at 50 packets a second both ways, median of 5 runs.
+
+| Legs per media core | Packets a second, all cores | Plain RTP | SRTP on both legs |
+|---|---|---|---|
+| 1,000 | 200,000 | 1.9 to 4.3 µs a packet, core 10 to 22 % busy | 2.5 to 3.8 µs, 12 to 19 % |
+| 2,000 | 400,000 | 2.4 µs, 24 % | 2.7 µs, 27 % |
+| 3,000 | 600,000 | 2.2 µs, 32 % | 3.0 to 3.2 µs, 46 to 49 % |
+
+At 6,000 legs a core the cores were full and packets were late, so that is past the limit on this machine.
+
+**SIP parser** (`cargo bench -p sip-message`): a realistic INVITE in 304 ns (2.0 GiB a second), a small response in 246 ns, and bytes that are not SIP rejected in 4 ns.
+
+## How it is checked
+
+- **534 saved tests,** many of them end to end over real sockets, with RFC 4475's torture messages for the parser.
+- **A chaos test** that runs thousands of calls between simulated phones over a simulated network that loses, repeats, delays and reorders packets. Phones cancel, reject, ring for ever, answer just as the caller cancels, and vanish without a word; a second phone answers as well; modules hold calls and give callees up; the server drains partway. At the end every caller must have its answer and the core must hold nothing. The long form, 3,000 calls a run with a new seed each time, settled in 60 of 60 runs.
+- **Fuzzing** of the parser, the signalling core and streams, with 200 recorded call flows as seeds.
+- **Dependency checks** on every lint run: known vulnerabilities, sources and licences.
+- **No `unsafe` code in 12 of the 14 crates.** The two that have it, `media-relay` and `udp-batch`, use it for Linux system calls.
 
 ## What is built
 
@@ -14,8 +65,6 @@ The name is that of a small moon of Saturn.
 - **Operations:** a call record for every call as JSON lines, and draining on SIGTERM.
 
 Not built yet: configuration files, registration, a SIP proxy in front for TCP and TLS, a cluster, and calls to devices on a MoQT relay.
-
-This is early work. The interfaces will change and nothing is published on crates.io.
 
 ## The crates
 

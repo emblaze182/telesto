@@ -1,36 +1,68 @@
-# SIP server manual: telesto
+# telesto manual
 
-`telesto` is a SIP server that bridges calls: it takes a call from
-one side, places it to the other, and carries the media between them.
+`telesto` is a SIP server that bridges calls: it takes a call from one
+side, places it to the other, and carries the media between them. A Lua
+script can decide what happens to each call.
 
-- [Starting](#starting) (this page)
-- [Options](options.md)
-- [Calls and media](calls-and-media.md)
-- [Operations](operations.md): reports, call records, draining, problems
+> **Work in progress, nowhere near a release.** This manual describes the
+> program as it is today. Options and behaviour change without notice,
+> and nothing here has run in production.
+
+| Page | What it covers |
+|---|---|
+| [Starting](#starting) (this page) | The first call, and what the machine needs |
+| [Scripting](scripting.md) | Deciding where calls go in Lua: routing, answering, bridging, keys and tones |
+| [Calls and media](calls-and-media.md) | A call from start to end, ringing and early media, codecs and transcoding, hold |
+| [Deployment](deployment.md) | Addresses and NAT, ports, cores, TLS, running behind a proxy and in containers |
+| [Options](options.md) | Every option of the program |
+| [Operations](operations.md) | Reports, call records, stopping, common problems |
 
 ## What it does today
 
-- SIP over UDP, TCP and TLS (TLS 1.3, mutual), IPv4 and IPv6 on one
+- **SIP** over UDP, TCP and TLS (TLS 1.3, mutual), IPv4 and IPv6 on one
   dual-stack socket.
 - **A route, or a script.** Every new INVITE is bridged to the address
-  given by `--route`, keeping the dialled user, unless a Lua script given
-  with `--script` decides otherwise: it can dial another target, answer
-  the call itself, hold it while it decides, or end it.
-- Media through the server: RTP and SRTP (keys in SDP, SDES), RTCP on
-  the RTP port (`rtcp-mux`), latching to the real source behind NAT.
-- Any codec is relayed when both sides share it. When they share none,
-  G.711 A-law and µ-law, G.722 and Opus are transcoded into each other.
-  Other codecs get 488.
-- Early media, reliable provisional responses (100rel and PRACK), late
-  offers (an INVITE with no SDP), forking (the first answer wins),
-  session timers, re-INVITE and hold.
-- Several signalling cores and media cores on one set of ports.
-- A busy core answers new calls with 503 and Retry-After.
-- A call record for every call, as JSON lines.
-- On SIGTERM it drains: new calls go elsewhere, running calls go on.
+  given by `--route`, keeping the dialled user, unless a Lua script
+  given with `--script` decides otherwise: it can dial another target,
+  answer the call itself, hold it while it decides, or end it.
+- **Media through the server:** RTP and SRTP (keys in SDP, SDES), RTCP
+  on the RTP port (`rtcp-mux`), latching to the real source behind NAT.
+- **Codecs:** any codec is relayed when both sides share it. When they
+  share none, G.711 A-law and µ-law, G.722 and Opus are transcoded into
+  each other. Other codecs get 488.
+- **Call features:** early media, reliable provisional responses
+  (100rel and PRACK), late offers (an INVITE with no SDP), forking (the
+  first answer wins), session timers, re-INVITE and hold.
+- **Scale on one machine:** several signalling cores and media cores on
+  one set of ports.
+- **Overload:** a busy core answers new calls with 503 and Retry-After.
+- **Records:** a call record for every call, as JSON lines.
+- **Stopping:** on SIGTERM it drains: new calls go elsewhere, running
+  calls go on.
 
 Not built yet: configuration files, registration, the SIP proxy in front
 for TCP and TLS, the cluster, and calls to devices on a MoQT relay.
+
+## Your first call
+
+You need two SIP phones or softphones that can call an address
+directly, and this machine's address on your network. In this example
+the machine is 192.168.1.20 and the phone to be called is at
+192.168.1.31.
+
+1. Start the server, with the second phone as the route:
+
+   ```sh
+   ./run telesto --route 192.168.1.31:5060 --advertise 192.168.1.20
+   ```
+
+2. On the first phone, call `sip:anything@192.168.1.20`.
+3. The second phone rings. Answer it, and you have audio both ways,
+   carried through the server.
+4. Hang up on either side. The other side is hung up too.
+
+To send different numbers to different phones, write a script of a few
+lines; the [scripting page](scripting.md) starts with exactly that.
 
 ## Starting
 

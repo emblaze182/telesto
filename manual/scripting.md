@@ -1,0 +1,318 @@
+# Scripting calls in Lua
+
+[Back to the manual](README.md)
+
+With `--script FILE`, telesto runs a Lua script that decides what happens
+to calls. Without a script, every call goes to `--route`.
+
+```sh
+telesto --route 192.0.2.50:5060 --advertise 192.0.2.10 --script calls.lua
+```
+
+- [The idea](#the-idea)
+- [Five scripts to start from](#five-scripts-to-start-from)
+- [The call object](#the-call-object)
+- [Deciding where a call goes](#deciding-where-a-call-goes)
+- [Waiting for what happens](#waiting-for-what-happens)
+- [Ringing and early media](#ringing-and-early-media)
+- [Tone sequences](#tone-sequences)
+- [Handlers for events](#handlers-for-events)
+- [Limits and safety](#limits-and-safety)
+- [When a script goes wrong](#when-a-script-goes-wrong)
+
+## The idea
+
+A script that defines `on_call(call)` has that function run once for
+every new call, from top to bottom. Where the script waits, for an
+answer, a key press or a time, it simply stops on that line and goes on
+when the thing has happened. You write a call the way you would describe
+it:
+
+```lua
+function on_call(call)
+  local callee = call:dial("sip:desk@192.0.2.30", 20000)
+  if not callee then
+    call:hangup("no_answer")
+  end
+end
+```
+
+Three things are worth knowing from the start:
+
+- **Waiting costs nothing.** Each call's script is a Lua coroutine on a
+  signalling core. No thread waits and no core is held while a script
+  sleeps or waits for an answer.
+- **A script ends with its call.** When the call ends, the script stops
+  where it waits. Nothing has to be cleaned up.
+- **Each signalling core runs the script for itself.** A value the script
+  keeps in a Lua variable is kept per core, so with `--sip-cores 4`
+  there are four copies. Keep things that belong to a call in the call.
+
+## Five scripts to start from
+
+### 1. Route by the number dialled
+
+```lua
+local desks = {
+  ["100"] = "sip:100@192.0.2.30",
+  ["200"] = "sip:200@192.0.2.31",
+}
+
+function on_call(call)
+  local target = desks[call.to.user]
+  if not target then
+    return call:hangup("unreachable")
+  end
+  call:dial(target)
+end
+```
+
+### 2. Try one target, then another
+
+`dial` takes a time in milliseconds. When the time is up, the callee is
+given up and `dial` returns `nil, "timeout"`.
+
+```lua
+function on_call(call)
+  if call:dial("sip:desk@192.0.2.30", 15000) then return end
+  if call:dial("sip:backup@192.0.2.31", 15000) then return end
+  call:hangup("no_answer")
+end
+```
+
+### 3. Answer the call and wait for a key
+
+`answer` makes telesto itself the far end of the call. Nobody else is
+called until the script says so.
+
+```lua
+function on_call(call)
+  call:answer()
+  local what, key = call:wait(10000)
+  if what == "key" and key == "1" then
+    call:bridge("sip:sales@192.0.2.40")
+  elseif what == "key" and key == "2" then
+    call:bridge("sip:service@192.0.2.41")
+  end
+  call:hangup()
+end
+```
+
+### 4. Hold a new call while you decide
+
+A script that waits before it has said what becomes of the call holds
+the call. The caller has only the `100 Trying` and hears nothing.
+
+```lua
+function on_call(call)
+  call:sleep(400)                -- or wait for a word from another module
+  call:dial("sip:unit@192.0.2.30", 20000)
+end
+```
+
+### 5. Note something in the call record
+
+```lua
+function on_call(call)
+  call:set("queue", "service")
+  call:dial()                    -- on by the node's route
+end
+```
+
+The value appears in the call's record under `vars`.
+
+## The call object
+
+| In a call's script | What it is or does |
+|---|---|
+| `call.id` | The call's number on this core |
+| `call.from`, `call.to` | The parties, each with `uri`, `user` and `host` |
+| `call.caller` | The caller's leg |
+| `call:alive()` | Whether the call is still there |
+| `call:sleep(ms)` | Waits |
+| `call:set(name, value)` | Sets a variable of the call. It goes into the call record |
+| `call:get(name)` | Reads a variable set before |
+| `call:hangup(cause)` | Ends the call. A call not answered yet is refused |
+
+The cause for `hangup` is optional: `"normal"`, `"busy"`, `"no_answer"`,
+`"unreachable"`, `"rejected"` or `"not_acceptable"`.
+
+A variable name has letters, digits and `_`, up to 32 of them. A value
+has up to 128 bytes. A call can carry up to 16 variables.
+
+## Deciding where a call goes
+
+A new call needs a decision: where it goes, or that telesto answers it,
+or that it ends. These are the ways to say it.
+
+| Call | What happens |
+|---|---|
+| `call:dial(target)` | Sends the call to `"sip:user@address"` and waits for the answer. Returns the callee's leg |
+| `call:dial()` | Sends the call on as dialled, by `--route`, and waits for the answer |
+| `call:dial(target, ms)` | The same with a time limit. Returns `nil, "timeout"` when the callee did not answer in time |
+| `call:start(target)` | Starts the call to a target and returns at once. What becomes of it comes from `call:wait` |
+| `call:answer()` | telesto answers the call itself. Returns the caller's leg, or `nil` |
+| `call:bridge(target)` | For a call telesto answered: passes it on and returns when that is over |
+| `call:bridge(target, ms)` | The same with a time for the callee to answer in |
+| `call:giveup(cause)` | Gives up the callee that is being called or is joined |
+| `call:hangup(cause)` | Ends the call |
+
+`bridge` returns two values:
+
+- `true` and why the callee left, when the callee came and the two have
+  talked;
+- `false` and why it did not come, such as `"busy"` or `"timeout"`.
+
+After `bridge` returns, the caller is still with telesto, so the script
+can go on: try another target, wait for a key, or hang up.
+
+### A call that is held
+
+A script that waits (with `sleep`, `wait` or a tool) before it has made
+one of the decisions above holds the call:
+
+- The caller gets nothing but the `100 Trying` it already has.
+- After 30 seconds without a decision, the call goes by `--route`.
+- The same happens when the script ends or fails without deciding, so a
+  script cannot lose a call by forgetting it.
+- A caller that gives up while held ends the call as usual.
+
+If your script only wants to watch a call that goes its normal way, say
+`call:dial()` first and wait afterwards.
+
+## Waiting for what happens
+
+`call:wait(ms)` returns whatever comes next. With no time it waits as
+long as it takes.
+
+| It returns | When |
+|---|---|
+| `"key", key, leg` | A key was pressed (DTMF) on that leg |
+| `"heard", sequence, leg` | A tones tool heard a sequence, such as `"4 7 1"` |
+| `"word", text, leg, module` | Another module has something to say |
+| `"ringing", nil, leg` | The callee rings (signalling only) |
+| `"media", nil, leg` | The callee sends audio before its answer |
+| `"answered", nil, leg` | The callee answered |
+| `"gone", cause, leg` | The callee left, or did not come |
+| `"timeout"` | The time is up |
+
+Legs are objects and can be compared: `leg == call.caller` tells you
+which side a key came from.
+
+```lua
+function on_call(call)
+  call:start("sip:desk@192.0.2.30")
+  while true do
+    local what, value = call:wait(30000)
+    if what == "answered" then return end
+    if what == "gone" then return call:hangup(value) end
+    if what == "timeout" then
+      call:giveup("no_answer")
+      return call:hangup("no_answer")
+    end
+  end
+end
+```
+
+## Ringing and early media
+
+telesto never plays a ringing tone of its own.
+
+- **A callee's 180** is signalling only. It is passed to the caller as
+  180, and the caller's phone rings by itself. The script is told
+  `"ringing"`.
+- **A callee's 183 with media** is early media. Its audio is carried to
+  the caller. The script is told `"media"`.
+- Both can come more than once for one call.
+
+When telesto answered the call itself and then bridges it, the caller is
+already connected and hears nothing while the callee rings, unless the
+callee sends early media.
+
+## Tone sequences
+
+The `tones` module hears and sends sequences of tones in a call's audio,
+as selective calling uses them. A script reaches it as a tool on a leg.
+
+```lua
+function on_call(call)
+  if call.to.user ~= "4200" then return call:dial() end
+  local caller = call:answer()
+  local tones = caller:tool("tones", { set = {1124, 1197, 1275}, tone_ms = 100 })
+  local id = tones:hear(5000)        -- up to 5 s for a sequence
+  if not id then return call:hangup() end
+  tones:send("2 0 1")                -- returns when it is sent
+  call:hangup()
+end
+```
+
+| Call | What it does |
+|---|---|
+| `leg:tool("tones", { set = {...}, tone_ms = 100 })` | Starts listening on that leg. `set` lists the frequencies in Hz; a tone is named by its place in the list, from 0 |
+| `tones:hear(ms)` | The next sequence heard, as `"4 7 1"`, or `nil` when the time is up |
+| `tones:send("9 9 2")` | Sends a sequence and returns when it is sent. The other side's audio is left out meanwhile |
+| `tones:send("9 9 2", { mix = true })` | Sends it mixed into the audio that passes |
+| `tool:word(text)`, `tool:wait(ms)` | A word to the tool's module, and its next word back or `nil` |
+
+## Handlers for events
+
+Beside `on_call`, a script can define functions that are called for
+events on any call. They run to their end and cannot wait.
+
+| Function | When |
+|---|---|
+| `on_call_started(call, from, to)` | A call started |
+| `on_call_answered(call, leg)` | A call was answered by this leg; `nil` where telesto answered |
+| `on_call_ended(call, cause)` | A call ended |
+| `on_key(call, leg, key, held_ms)` | A key was pressed |
+| `on_word(from, call, leg, text)` | Another module has something to say |
+
+Here `call` is the call's number, and `leg` is 0 for the caller and 1
+and up for callees.
+
+| Function | What it does |
+|---|---|
+| `log(text)` | Writes a line to telesto's log |
+| `word(name, call, leg, text)` | Sends a word to the module of that name |
+| `answer(call)` | In `on_call_started`: telesto answers the call itself |
+| `hangup(call, cause)` | Ends the call |
+
+```lua
+local answered = 0
+
+function on_call_answered(call, leg)
+  answered = answered + 1
+end
+
+function on_call_ended(call, cause)
+  log("call " .. call .. " ended: " .. cause .. "; answered so far " .. answered)
+end
+```
+
+Remember that `answered` here counts per signalling core.
+
+## Limits and safety
+
+A script cannot hurt the server.
+
+- **It has Lua's `string`, `table` and `math`, and nothing else.** There
+  are no files, no system calls and no loading of code.
+- **Steps are limited.** A handler that runs too long without waiting is
+  stopped with an error.
+- **Memory is limited** to 16 MB for a core's script.
+- **It never runs per packet.** A script handles signalling events;
+  media goes past it.
+
+The language is Lua 5.4.
+
+## When a script goes wrong
+
+- **A script that cannot be loaded stops the start.** telesto reads and
+  tries the script before it takes any call, and says what is wrong.
+- **An error while running** is logged and counted, and the next event
+  is handled as if nothing had happened.
+- **A call telesto answered is hung up** when its script ends or fails.
+- **A new call whose script fails before deciding** goes by `--route`.
+
+Not built yet: reloading a changed script without a restart, settings
+in the script, and a list of targets tried at once.
