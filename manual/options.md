@@ -89,6 +89,13 @@ in setup. Requests of calls already running are never refused.
 
 The format is in [Operations](operations.md#call-records).
 
+## Checking a script
+
+`telesto --check FILE` tries a script as a running server would, says
+whether it loads and its version, and exits: 0 if it loads, 1 if not.
+It needs no other option. See
+[Checking a script](scripting.md#checking-a-script).
+
 ## Running and stopping
 
 | Option | Default | What it does |

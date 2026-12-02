@@ -17,6 +17,8 @@ telesto --route 192.0.2.50:5060 --advertise 192.0.2.10 --script calls.lua
 - [Ringing and early media](#ringing-and-early-media)
 - [Tone sequences](#tone-sequences)
 - [Handlers for events](#handlers-for-events)
+- [Checking a script](#checking-a-script)
+- [Changing a script while telesto runs](#changing-a-script-while-telesto-runs)
 - [Limits and safety](#limits-and-safety)
 - [When a script goes wrong](#when-a-script-goes-wrong)
 
@@ -291,15 +293,34 @@ end
 
 Remember that `answered` here counts per signalling core.
 
+## Checking a script
+
+`telesto --check FILE` tries a script the way a server does at its
+start and when the file changes, and starts nothing else. It needs no
+other option.
+
+```sh
+$ telesto --check calls.lua
+telesto: script calls.lua, version e4b8fa9b…: loads
+```
+
+It exits with 0 if the script loads and with 1 if not, after printing
+the error. Run it before a script is rolled out, by hand or in CI/CD:
+what it accepts, a running server takes.
+
+A script loads when its top level runs to its end within the limits on
+steps and memory. That catches a syntax error, an error at the top
+level and a top level that never ends. It does not run any handler, so
+an error inside `on_call` shows only when a call comes.
+
 ## Changing a script while telesto runs
 
 telesto reads the script's file again every `--script-reload` seconds
 (10 by default). When it has changed:
 
-1. **The new version is tried first,** in a Lua state of its own: its
-   top level must run to its end within the limits. A version that
-   fails is not taken. The error is logged and the version before goes
-   on.
+1. **The new version is tried first,** in a Lua state of its own, as
+   `--check` does. A version that fails is not taken. The error is
+   logged and the version before goes on.
 2. **New calls get the new version.** Each signalling core loads it
    beside the version it has.
 3. **A call in progress keeps its version** until it ends: its script
@@ -335,6 +356,7 @@ The language is Lua 5.4.
 
 - **A script that cannot be loaded stops the start.** telesto reads and
   tries the script before it takes any call, and says what is wrong.
+  `telesto --check FILE` says the same without starting.
 - **An error while running** is logged and counted, and the next event
   is handled as if nothing had happened.
 - **A call telesto answered is hung up** when its script ends or fails.

@@ -503,3 +503,46 @@ fn a_changed_script_is_taken_for_new_calls_and_calls_in_progress_keep_theirs() {
     assert!(node.exited_within(Duration::from_secs(5)).is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `--check FILE` tries a script as a node would, at its start or when
+/// the file changes, and says whether it loads, without starting
+/// anything: no route, no address, no port.
+#[test]
+fn the_check_says_whether_a_script_loads_without_starting_a_node() {
+    let dir = records_dir("check");
+    let check = |name: &str, text: &str| {
+        let file = dir.join(name);
+        std::fs::write(&file, text).unwrap();
+        let started = Instant::now();
+        let output = Command::new(env!("CARGO_BIN_EXE_telesto"))
+            .args(["--check", file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), said)
+    };
+    let good = "function on_call(call) call:dial() end\n";
+    let (loads, said) = check("good.lua", good);
+    assert!(loads, "{said}");
+    assert!(said.contains("good.lua"), "{said}");
+    assert!(said.contains(&version_of(good)), "{said}");
+
+    let (loads, said) = check("broken.lua", "function on_call(call\n");
+    assert!(!loads);
+    assert!(said.contains("broken.lua"), "{said}");
+    let (loads, said) = check("fails.lua", "error('not today')\n");
+    assert!(!loads);
+    assert!(said.contains("not today"), "{said}");
+    let (loads, said) = check("endless.lua", "while true do end\n");
+    assert!(!loads);
+    assert!(said.contains("too many steps"), "{said}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_telesto"))
+        .args(["--check", dir.join("none.lua").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("none.lua"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2,6 +2,7 @@
 //! every call to one fixed route. For the first real call.
 //!
 //! ```text
+//! telesto --check FILE
 //! telesto --route 192.0.2.50:5060 --advertise 192.0.2.10 \
 //!            [--advertise 2001:db8::10] [--listen [::]:5060] \
 //!            [--media 192.0.2.10] [--media 2001:db8::10] \
@@ -76,6 +77,11 @@
 //! changes. Write a new version whole and rename it over the file, as a
 //! ConfigMap is changed, so that half a file is never read.
 //!
+//! `--check FILE` tries a script as a node would, at its start or when
+//! the file changes, and says whether it loads and its version; it
+//! starts nothing and needs no other option. It exits with 0 if the
+//! script loads and 1 if not, for a check before a script is rolled out.
+//!
 //! `--cdr` writes a call record for every call that ended, one line of JSON
 //! each, into files in DIR (the `cdr` crate). `--node` names this
 //! node in every record and file (default `telesto`). Files follow the
@@ -125,6 +131,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     let mut cdr_dir: Option<std::path::PathBuf> = None;
     let mut script_file: Option<std::path::PathBuf> = None;
     let mut script_reload = Duration::from_secs(10);
+    let mut check: Option<std::path::PathBuf> = None;
     let mut cdr_config = cdr::Config::default();
     let mut streams = StreamConfig::default();
     let (mut tls_cert, mut tls_key, mut tls_ca, mut route_name) = (None, None, None, None);
@@ -195,6 +202,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             "--report" => report_every = Duration::from_secs(value.parse()?),
             "--cdr" => cdr_dir = Some(value.into()),
             "--script" => script_file = Some(value.into()),
+            "--check" => check = Some(value.into()),
             "--script-reload" => script_reload = Duration::from_secs(value.parse()?),
             "--node" => cdr_config.node = value,
             "--cdr-rotate" => {
@@ -213,6 +221,11 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => return Err(format!("unknown flag {flag}").into()),
         }
+    }
+    if let Some(file) = check {
+        let (_, id, _) = load_script(&file)?;
+        eprintln!("telesto: script {}, version {id}: loads", file.display());
+        return Ok(());
     }
     let (route_protocol, route) = route.ok_or("--route is required")?;
     streams.tls = match (tls_cert, tls_key, tls_ca) {
@@ -294,22 +307,13 @@ Give the process CAP_NET_ADMIN, or raise net.core.rmem_max to {} or more",
     // The script is read and tried once here, so a script that cannot
     // be loaded stops the start and not a core later.
     let script = script_file
-        .map(
-            |file| -> Result<
-                (std::path::PathBuf, String, script::Latest),
-                Box<dyn std::error::Error>,
-            > {
-                let name = file.display().to_string();
-                let text =
-                    std::fs::read_to_string(&file).map_err(|error| format!("{name}: {error}"))?;
-                let id = version_of(&text);
-                let latest = script::Latest::new(script::Version::new(&name, &text, &id))?;
-                eprintln!("telesto: script {name}, version {id}");
-                Ok((file, text, latest))
-            },
-        )
-        .transpose()?
-        .map(|(file, text, latest)| (file, text, Arc::new(latest)));
+        .map(|file| {
+            load_script(&file).map(|(text, id, latest)| {
+                eprintln!("telesto: script {}, version {id}", file.display());
+                (file, text, Arc::new(latest))
+            })
+        })
+        .transpose()?;
     let modules = |core: usize| -> Vec<Box<dyn signal::Module>> {
         let mut modules: Vec<Box<dyn signal::Module>> = records
             .iter()
@@ -483,6 +487,19 @@ goes on: {error}"
             }
         }
     }
+}
+
+/// Reads a script and tries it, as at the start and for `--check`: its
+/// text, its version, and the version new calls get, or why it cannot
+/// be loaded.
+fn load_script(
+    file: &std::path::Path,
+) -> Result<(String, String, script::Latest), Box<dyn std::error::Error>> {
+    let name = file.display().to_string();
+    let text = std::fs::read_to_string(file).map_err(|error| format!("{name}: {error}"))?;
+    let id = version_of(&text);
+    let latest = script::Latest::new(script::Version::new(&name, &text, &id))?;
+    Ok((text, id, latest))
 }
 
 /// A script's version: the SHA-256 of its text in hexadecimal, as
