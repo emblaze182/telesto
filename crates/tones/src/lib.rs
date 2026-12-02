@@ -14,11 +14,11 @@
 //!   on that leg, tells whoever asked each sequence it hears there, and
 //!   sends the sequences it is asked to.
 //!
-//! - `Tone` is a tone toward a leg: one to four frequencies together,
-//!   on a cadence of on and off times or without a pause, as a busy or
-//!   ringing tone is. `Play` is the module that plays one on a leg when
-//!   a script or module asks, under the name `play`, and never by
-//!   itself.
+//! - `Tone` is a tone toward a leg, as a tone string in TGML says it
+//!   (`tgml`): groups of frequencies mixed, their times on and off, their
+//!   level and how it changes, and repeats. `Play` is the module that
+//!   plays one on a leg when a script or module asks, under the name
+//!   `play`, and never by itself.
 //!
 //! The detection lives here and nowhere else: the media side decodes and
 //! hands the audio over, and knows nothing of tones.
@@ -28,9 +28,10 @@
 mod detector;
 mod play;
 mod sender;
+pub mod tgml;
 
 pub use detector::{Detector, Sequence, MOST_IN_SEQUENCE, MOST_TONES};
-pub use play::{tone_word, Play, Tone, MOST_CADENCE, MOST_HERTZ, PLAY};
+pub use play::{tone_word, Play, Tone, PLAY};
 pub use sender::{Sender, MOST_QUEUED, PAUSE};
 
 use audio::{Report, Stage};

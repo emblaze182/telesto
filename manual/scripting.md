@@ -262,7 +262,9 @@ end
 
 A script can play a tone toward a leg: a ringing tone while a callee
 rings, or a busy tone before it hangs up. telesto plays one only when a
-script says so.
+script says so. A tone is a string in TGML, a notation for telephone
+tones in wide use, so tone strings written elsewhere play here as they
+are.
 
 ```lua
 function on_call(call)
@@ -271,7 +273,7 @@ function on_call(call)
   while true do
     local what = call:wait(30000)
     if what == "ringing" then
-      caller:play({ hertz = {425}, cadence = {1000, 4000} })
+      caller:play("%(1000,4000,425)", -1)
     elseif what == "media" then
       caller:quiet()                  -- the callee's own audio comes
     elseif what == "answered" then
@@ -280,7 +282,7 @@ function on_call(call)
       return call:hangup()
     else                              -- gone, or 30 s without news
       call:giveup("no_answer")
-      caller:play({ hertz = {425}, cadence = {500, 500} })
+      caller:play("%(500,500,425)", -1)
       call:sleep(3000)
       return call:hangup("busy")
     end
@@ -290,20 +292,46 @@ end
 
 | Call | What it does |
 |---|---|
-| `leg:play({ hertz = {425}, cadence = {1000, 4000} })` | Plays a tone toward the leg until `leg:quiet()`, another tone, or the end of the call |
+| `leg:play(tgml)` | Plays the tone string toward the leg, once |
+| `leg:play(tgml, loops)` | The same `loops` times, or with `-1` until `leg:quiet()`, another tone, or the end of the call |
 | `leg:quiet()` | No more tone toward the leg |
 
-- **`hertz`** lists one to four frequencies, from 300 to 3400 Hz, played
-  together: `{425}`, or `{440, 480}`.
-- **`cadence`** lists on and off times in milliseconds, in turn, and
-  repeats: `{1000, 4000}`, or `{400, 200, 400, 2000}`. At most four
-  pairs, each time 10 to 10,000 ms. Without a cadence the tone never
-  pauses.
-- **Each frequency** peaks about 18 dB under full scale. The pauses
-  are silence, which is still sent.
+A tone string is statements separated by `;` or line ends:
+
+| Statement | What it does |
+|---|---|
+| `%(on,off,hertz,...)` | A tone group: the frequencies mixed for `on` ms, then `off` ms of silence (0 for none) |
+| `v=-10` | The level of the groups after it, in dB relative to 0 dBm0, each frequency at it. -15 until one is given |
+| `>=ms` | While a group plays, its level falls every `ms` milliseconds by the step of `+=` |
+| `<=ms` | The same, rising |
+| `+=dB` | That step, 0 or more |
+| `d=ms` | The longest time on of the groups after it |
+| `l=n` | The next group `n` times |
+| `L=n` | The whole string `n` times |
+| `w=ms` | A silent wait, there |
+| `c=n`, `r=hz` | Read, and nothing: a tone is one channel at telesto's rate for stages, 8000 Hz |
+
+Some tone strings:
+
+| Tone | String |
+|---|---|
+| Ringing, 425 Hz, 1 s on, 4 s off | `%(1000,4000,425)` |
+| Ringing, 440 and 480 Hz, 2 s on, 4 s off | `%(2000,4000,440,480)` |
+| Ringing in two parts | `%(400,200,400,450);%(400,2000,400,450)` |
+| Busy | `%(500,500,425)` |
+| Special information tone | `%(274,0,913.8);%(274,0,1370.6);%(380,0,1776.7)` |
+| A chime that fades | `v=-7;%(100,0,941,1477);>=2;+=.1;%(1400,0,350,440)` |
+
+- **Frequencies** are above 0 and under 4000 Hz, half the rate.
+- **Levels** above about +3 dBm0 for the sum of a group clip.
+- **The pauses** are silence, which is still sent. A tone played so many
+  times sends nothing once it is over.
 - **In a bridge** the tone is mixed into what passes.
-- **A tone that cannot be played**, such as a frequency out of range or
-  an odd number of times, is an error of the script at that line.
+- **A tone string that cannot be played** is an error of the script at
+  that line, saying what and at which character, as
+  `play: not TGML: a tone group %(...) or a setting such as v=-10, at character 18`.
+  A tone string is at most 4096 characters.
+- **Not read:** DTMF digits in a tone string.
 - A leg is played to when telesto sends it audio: the caller of a call
   it answered, and a leg in a bridge once its media flows. A leg whose
   codec telesto cannot encode gets no tone.

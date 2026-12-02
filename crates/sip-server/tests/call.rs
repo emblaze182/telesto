@@ -2956,7 +2956,7 @@ fn a_script_plays_a_tone_toward_its_caller_and_is_quiet_again() {
     const SCRIPT: &str = r#"
         function on_call(call)
           local caller = call:answer()
-          caller:play({ hertz = {425}, cadence = {200, 200} })
+          caller:play("%(200,200,425)", -1)
           call:sleep(1200)
           caller:quiet()
           call:sleep(600)

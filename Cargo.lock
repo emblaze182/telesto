@@ -780,6 +780,7 @@ dependencies = [
  "criterion",
  "mlua",
  "signal",
+ "tones",
 ]
 
 [[package]]

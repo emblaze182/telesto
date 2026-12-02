@@ -1094,17 +1094,18 @@ fn a_call_is_not_held_for_nothing_and_not_kept_by_a_script_that_is_over() {
     assert_eq!(c.after(50), []);
 }
 
-/// A tone at the script's command: played toward a leg by the module
-/// `play` until the leg is quiet again or another tone takes its place.
+/// A tone at the script's command, a string in TGML: played toward a
+/// leg by the module `play`, once, so many times or for ever, until the
+/// leg is quiet again or another tone takes its place.
 #[test]
 fn a_script_plays_a_tone_toward_a_leg_until_it_is_quiet() {
     let mut c = Calling::new(
         r#"
         function on_call(call)
           local caller = call:answer()
-          caller:play({ hertz = {425}, cadence = {1000, 4000} })
+          caller:play("%(1000,4000,425)", -1)
           call:sleep(3000)
-          caller:play({ hertz = {440, 480} })
+          caller:play("v=-10;%(10000,0,350,440)")
           call:sleep(1000)
           caller:quiet()
           call:hangup("busy")
@@ -1113,8 +1114,8 @@ fn a_script_plays_a_tone_toward_a_leg_until_it_is_quiet() {
     );
     let play = |text: &str| Did::Word("play".into(), Some(0), text.into());
     assert_eq!(c.start(b"sip:4200@node"), [Did::Answer(42)]);
-    assert_eq!(c.answered(), [play("tone 425 1000 4000")]);
-    assert_eq!(c.after(3_000), [play("tone 440,480")]);
+    assert_eq!(c.answered(), [play("tone -1 %(1000,4000,425)")]);
+    assert_eq!(c.after(3_000), [play("tone 1 v=-10;%(10000,0,350,440)")]);
     assert_eq!(
         c.after(1_000),
         [play("quiet"), Did::Hangup(42, Cause::Busy)]
@@ -1127,13 +1128,14 @@ fn a_script_plays_a_tone_toward_a_leg_until_it_is_quiet() {
 #[test]
 fn a_tone_that_cannot_be_played_is_an_error_of_the_script() {
     for tone in [
-        "{}",
-        "{ hertz = {} }",
-        "{ hertz = {120} }",
-        "{ hertz = {400, 500, 600, 700, 800} }",
-        "{ hertz = {425}, cadence = {1000} }",
-        "{ hertz = {425}, cadence = {5, 100} }",
-        "{ hertz = {'loud'} }",
+        "",
+        "{ hertz = {425} }",
+        "'%(100,100)'",
+        "'%(100,0,120000)'",
+        "'v=loud;%(100,0,425)'",
+        "'%(1000,4000,425)', 0",
+        "'%(1000,4000,425)', 1.5",
+        "'%(1000,4000,425)', 'often'",
     ] {
         let mut c = Calling::new(&format!(
             "function on_call(call)\n  call.caller:play({tone})\nend\n"
@@ -1147,6 +1149,12 @@ fn a_tone_that_cannot_be_played_is_an_error_of_the_script() {
         // Saying what is wrong with the tone.
         assert!(lines[0].contains("play: "), "{tone}: {lines:?}");
     }
+    // Where in the tone string, as the module reads it.
+    let mut c =
+        Calling::new("function on_call(call)\n  call.caller:play('%(1000,4000,425);x=3')\nend\n");
+    c.start(b"sip:4200@node");
+    let lines = c.lines.borrow();
+    assert!(lines[0].contains("at character 18"), "{lines:?}");
 }
 
 /// The manual's example of a tone: a ringing tone while the callee
@@ -1158,7 +1166,7 @@ function on_call(call)
   while true do
     local what = call:wait(30000)
     if what == "ringing" then
-      caller:play({ hertz = {425}, cadence = {1000, 4000} })
+      caller:play("%(1000,4000,425)", -1)
     elseif what == "media" then
       caller:quiet()                  -- the callee's own audio comes
     elseif what == "answered" then
@@ -1167,7 +1175,7 @@ function on_call(call)
       return call:hangup()
     else                              -- gone, or 30 s without news
       call:giveup("no_answer")
-      caller:play({ hertz = {425}, cadence = {500, 500} })
+      caller:play("%(500,500,425)", -1)
       call:sleep(3000)
       return call:hangup("busy")
     end
@@ -1190,7 +1198,7 @@ fn the_manual_s_ringing_tone_plays_while_the_callee_rings() {
     assert_eq!(c.answered(), [Did::Dial(42, "sip:desk@192.0.2.30".into())]);
     assert_eq!(
         c.signal(&callee(Kind::CalleeProgress, b"ringing")),
-        [play("tone 425 1000 4000")]
+        [play("tone -1 %(1000,4000,425)")]
     );
     assert_eq!(c.after(8_000), []);
     assert_eq!(
@@ -1211,7 +1219,10 @@ fn the_manual_s_ringing_tone_plays_while_the_callee_rings() {
     c.signal(&callee(Kind::CalleeProgress, b"ringing"));
     assert_eq!(
         c.after(30_000),
-        [Did::GiveUp(42, Cause::NoAnswer), play("tone 425 500 500")]
+        [
+            Did::GiveUp(42, Cause::NoAnswer),
+            play("tone -1 %(500,500,425)")
+        ]
     );
     assert_eq!(c.after(3_000), [Did::Hangup(42, Cause::Busy)]);
     assert_eq!(c.script.errors(), 0);

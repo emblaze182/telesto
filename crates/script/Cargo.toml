@@ -9,6 +9,7 @@ description = "telesto module: scripts in Lua that handle call events and use ot
 
 [dependencies]
 signal = { path = "../signal" }
+tones = { path = "../tones" }
 # Lua 5.4, built from the source the crate carries (mlua for the
 # first milestone, our own engine later).
 mlua = { version = "0.10", features = ["lua54", "vendored"] }

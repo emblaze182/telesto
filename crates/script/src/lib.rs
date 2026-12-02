@@ -36,7 +36,7 @@
 //! | `tool:word(text)`, `tool:wait(ms)` | A word to the tool's module, and its next word back or `nil` |
 //! | `tones:hear(ms)` | The next sequence heard, as `"4 7 1"`, or `nil` when the time is up |
 //! | `tones:send("9 9 2", { mix = true })` | Sends a sequence and returns when it is sent; alone on the line unless mixed |
-//! | `leg:play({ hertz = {425}, cadence = {1000, 4000} })` | Plays a tone toward the leg, by the module `play`, until `leg:quiet()` or another tone: one to four frequencies together from 300 to 3400 Hz, and pairs of on and off times, at most four, each 10 to 10,000 ms; with no cadence it never pauses. One that cannot be played is an error of the script |
+//! | `leg:play(tgml, loops)` | Plays a tone string in TGML toward the leg, by the module `play`, as `"v=-10;%(1000,4000,425)"`: `loops` times, 1 when not given, or for ever with -1, until `leg:quiet()` or another tone. One that cannot be played is an error of the script |
 //! | `leg:quiet()` | No more tone toward the leg |
 //!
 //! Each call's script is a Lua coroutine on the signaling core, resumed
@@ -173,7 +173,8 @@ type Log = Rc<RefCell<Box<dyn FnMut(&str)>>>;
 const CALLS: &str = r#"
 local yield = coroutine.yield
 local answer, hangup, word, alive, dial, giveup, route = answer, hangup, word, __alive, __dial, __giveup, __route
-local tostring, type, error, ipairs = tostring, type, error, ipairs
+local tgml = __tgml
+local tostring, type, error = tostring, type, error
 local concat, setmetatable, format = table.concat, setmetatable, string.format
 
 local Call = {}; Call.__index = Call
@@ -279,40 +280,21 @@ function tones.send(tool, what, options)
   yield("sleep", count * tool.tone_ms + 40)
 end
 
--- The word for the module "play" of a tone: one to four frequencies
--- together, and pairs of on and off times. Or what is wrong with it.
-local function tone_word(tone)
-  local hertz = type(tone) == "table" and tone.hertz
-  if type(hertz) ~= "table" or #hertz < 1 or #hertz > 4 then
-    return nil, "hertz is a list of one to four frequencies"
+-- Plays a tone string in TGML toward the leg, `loops` times, or for
+-- ever with -1, in place of one it plays there. One that cannot be
+-- played is an error where it is asked.
+function Leg:play(tone, loops)
+  loops = loops or 1
+  if type(loops) ~= "number" or loops % 1 ~= 0 or (loops < 1 and loops ~= -1)
+      or loops > 4294967295 then
+    error("play: loops is 1 or more, or -1 for ever", 2)
   end
-  for _, each in ipairs(hertz) do
-    if type(each) ~= "number" or each < 300 or each > 3400 then
-      return nil, "a frequency is from 300 to 3400 Hz"
-    end
+  if type(tone) ~= "string" then
+    error("play: a tone is a string in TGML, as \"%(1000,4000,425)\"", 2)
   end
-  local word = "tone " .. concat(hertz, ",")
-  local cadence = tone.cadence
-  if cadence ~= nil then
-    if type(cadence) ~= "table" or #cadence % 2 ~= 0 or #cadence > 8 then
-      return nil, "a cadence is pairs of on and off times, at most four"
-    end
-    for _, ms in ipairs(cadence) do
-      if type(ms) ~= "number" or ms % 1 ~= 0 or ms < 10 or ms > 10000 then
-        return nil, "a time of a cadence is whole milliseconds from 10 to 10000"
-      end
-      word = word .. format(" %d", ms)
-    end
-  end
-  return word
-end
-
--- Plays a tone toward the leg until it is quiet, or another takes its
--- place. A tone that cannot be played is an error where it is asked.
-function Leg:play(tone)
-  local word_of, wrong = tone_word(tone)
-  if not word_of then error("play: " .. wrong, 2) end
-  word("play", self.call.id, self.number, word_of)
+  local wrong = tgml(tone)
+  if wrong then error("play: " .. wrong, 2) end
+  word("play", self.call.id, self.number, format("tone %d %s", loops, tone))
 end
 function Leg:quiet() word("play", self.call.id, self.number, "quiet") end
 
@@ -556,12 +538,32 @@ impl Script {
             })
             .map_err(problem)?;
         globals.set("__route", route).map_err(problem)?;
+        // What is wrong with a tone string, read as the module `play`
+        // reads it; nothing for one that can be played.
+        let tgml = lua
+            .create_function(|_, text: mlua::String| {
+                Ok(match text.to_str() {
+                    Ok(text) => tones::tgml::read(&text)
+                        .err()
+                        .map(|wrong| wrong.to_string()),
+                    Err(_) => Some("a tone string is text".to_owned()),
+                })
+            })
+            .map_err(problem)?;
+        globals.set("__tgml", tgml).map_err(problem)?;
         let new_call: Function = lua
             .load(CALLS)
             .set_name("=call")
             .call(())
             .map_err(problem)?;
-        for taken in ["coroutine", "__alive", "__dial", "__giveup", "__route"] {
+        for taken in [
+            "coroutine",
+            "__alive",
+            "__dial",
+            "__giveup",
+            "__route",
+            "__tgml",
+        ] {
             globals.set(taken, Value::Nil).map_err(problem)?;
         }
 
