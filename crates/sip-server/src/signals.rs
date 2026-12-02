@@ -5,7 +5,7 @@
 //! Call events (started, answered, ended) go to the same modules as
 //! signals nobody answers, and a module can follow single calls.
 
-use super::{Core, Due, Sent, Transport, ALLOW};
+use super::{Core, Due, Sent, Transport, ALLOW, HOLD_LIMIT};
 use session::Role;
 use session::{LegId, Media};
 use signal::{Action, Actions, Key, Kind, Module, Reply, Signal, SignalId, Verdict};
@@ -1071,13 +1071,23 @@ impl<T: Transport> Core<T> {
                 }
                 Action::HoldCall(call) => {
                     if let Some(slot) = self.calls.get_mut(&call).filter(|slot| !slot.done) {
-                        if slot.call.state() == session::CallState::New {
+                        let state = slot.call.state();
+                        if state == session::CallState::New {
                             slot.held = true;
+                        } else if state == session::CallState::Routing
+                            && slot.failed.is_some()
+                            && !slot.held
+                        {
+                            // Its callees are all gone: a module tries
+                            // another target, in its own time.
+                            slot.held = true;
+                            slot.hold_until = Some(self.now + HOLD_LIMIT);
+                            self.wheel.set(self.now, HOLD_LIMIT, Due::Held(call));
                         }
                     }
                 }
                 Action::RouteCall(call) => self.release_hold(call, media),
-                Action::Dial { call, target } => self.dial_on(call, target.as_bytes(), media),
+                Action::Dial { call, targets } => self.dial_on(call, &targets, media),
                 Action::EndCall(call, cause) => {
                     if self.calls.get(&call).is_some_and(|slot| !slot.done) {
                         self.end_call(call, cause_by_module(cause), media);

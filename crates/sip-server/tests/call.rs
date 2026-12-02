@@ -3077,3 +3077,251 @@ fn a_script_plays_a_tone_toward_its_caller_and_is_quiet_again() {
     let stats = server.stop();
     assert_eq!((stats.calls_answered, stats.calls_ended), (1, 1));
 }
+
+/// A caller with a call to the node: it sends INVITE, ACK and BYE in
+/// one call and its dialog, and answers what it is asked.
+struct Calling<'a> {
+    phone: &'a Phone,
+    server: SocketAddr,
+    call_id: &'static str,
+    from: String,
+}
+
+impl<'a> Calling<'a> {
+    /// Calls `user` at the node with G.711 A-law.
+    fn start(phone: &'a Phone, server: SocketAddr, call_id: &'static str, user: &str) -> Self {
+        let calling = Self {
+            phone,
+            server,
+            call_id,
+            from: format!("<sip:alice@{}>;tag=alice1", phone.sip_address()),
+        };
+        let to = format!("<sip:{user}@{server}>");
+        calling.send(
+            &format!("INVITE sip:{user}@{server} SIP/2.0"),
+            "1 INVITE",
+            &to,
+            "invite",
+            &g711_sdp(phone, 8),
+        );
+        phone.expect("SIP/2.0 100");
+        calling
+    }
+
+    fn send(&self, start: &str, cseq: &str, to: &str, branch: &str, body: &str) {
+        let me = self.phone.sip_address();
+        self.phone.send(
+            &message(
+                start,
+                &[
+                    (
+                        "Via",
+                        &format!("SIP/2.0/UDP {me};branch=z9hG4bK{branch};rport"),
+                    ),
+                    ("Max-Forwards", "70"),
+                    ("From", &self.from),
+                    ("To", to),
+                    ("Call-ID", self.call_id),
+                    ("CSeq", cseq),
+                    ("Contact", &format!("<sip:alice@{me}>")),
+                ],
+                body,
+            ),
+            self.server,
+        );
+    }
+
+    /// The next final response, after any provisional ones.
+    fn final_response(&self) -> String {
+        loop {
+            let (text, _) = self.phone.expect("SIP/2.0 ");
+            if !text.starts_with("SIP/2.0 1") {
+                return text;
+            }
+        }
+    }
+
+    /// Acknowledges the answer `ok` and hangs up; `callee` gets the BYE.
+    fn talk_and_hang_up(&self, ok: &str, callee: &Phone) {
+        let server = self.server;
+        let to = header(ok, "To").to_owned();
+        self.send(
+            &format!("ACK sip:telesto@{server} SIP/2.0"),
+            "1 ACK",
+            &to,
+            "ack",
+            "",
+        );
+        self.send(
+            &format!("BYE sip:telesto@{server} SIP/2.0"),
+            "2 BYE",
+            &to,
+            "bye",
+            "",
+        );
+        self.phone.expect("SIP/2.0 200");
+        let (bye, from) = callee.expect("BYE ");
+        callee.send(&response(&bye, "200 OK", None, None, ""), from);
+    }
+}
+
+/// A callee's ring and answer: `180 Ringing`, then on `answer` a 200 with
+/// G.711 A-law, which the node acknowledges.
+fn rings(callee: &Phone, user: &str, tag: &str) -> (String, SocketAddr) {
+    let (invite, from) = callee.expect(&format!("INVITE sip:{user}@"));
+    callee.send(&response(&invite, "180 Ringing", Some(tag), None, ""), from);
+    (invite, from)
+}
+
+fn answers(callee: &Phone, invite: &str, from: SocketAddr, tag: &str) {
+    let address = callee.sip_address().to_string();
+    let ok = response(
+        invite,
+        "200 OK",
+        Some(tag),
+        Some(&address),
+        &g711_sdp(callee, 8),
+    );
+    callee.send(&ok, from);
+    callee.expect("ACK ");
+}
+
+/// A callee that is cancelled: it answers the CANCEL and its INVITE with
+/// 487, and gets the ACK.
+fn is_cancelled(callee: &Phone, invite: &str, from: SocketAddr, tag: &str) {
+    let (cancel, cancel_from) = callee.expect("CANCEL ");
+    callee.send(&response(&cancel, "200 OK", None, None, ""), cancel_from);
+    callee.send(
+        &response(invite, "487 Request Terminated", Some(tag), None, ""),
+        from,
+    );
+    callee.expect("ACK ");
+}
+
+/// The manual's "try one target, then another": a callee that does not
+/// answer in time is given up, and the script dials the next target in
+/// the same call, which the caller sees only as its answer.
+#[test]
+fn a_script_tries_one_target_then_another_in_the_same_call() {
+    let caller = Phone::new("127.0.0.1");
+    let desk = Phone::new("127.0.0.1");
+    let backup = Phone::new("127.0.0.1");
+    let route = Phone::new("127.0.0.1");
+    let script = r#"
+        function on_call(call)
+          if call:dial("sip:desk@DESK", 800) then return end
+          if call:dial("sip:backup@BACKUP", 5000) then return end
+          call:hangup("no_answer")
+        end
+    "#
+    .replace("DESK", &desk.sip_address().to_string())
+    .replace("BACKUP", &backup.sip_address().to_string());
+    let server = Server::start_with_modules(
+        route.sip_address(),
+        38_200,
+        Admission::default(),
+        move || vec![Box::new(script::Script::load(&script, "test.lua").unwrap())],
+    );
+    let calling = Calling::start(&caller, server.address, "then-1@test", "4100");
+    let (invite, from) = rings(&desk, "desk", "desk1");
+    caller.expect("SIP/2.0 180");
+    is_cancelled(&desk, &invite, from, "desk1");
+    let (invite, from) = backup.expect("INVITE sip:backup@");
+    answers(&backup, &invite, from, "backup1");
+    let ok = calling.final_response();
+    assert!(ok.starts_with("SIP/2.0 200"), "{ok}");
+    calling.talk_and_hang_up(&ok, &backup);
+    let stats = server.stop();
+    assert_eq!((stats.calls_answered, stats.calls_ended), (1, 1));
+}
+
+/// Several targets at once: all are called, one that refuses does not
+/// end the call while others ring, the first to answer is joined and
+/// the others are cancelled.
+#[test]
+fn a_script_calls_several_targets_at_once_and_the_first_to_answer_wins() {
+    let caller = Phone::new("127.0.0.1");
+    let desks = [
+        Phone::new("127.0.0.1"),
+        Phone::new("127.0.0.1"),
+        Phone::new("127.0.0.1"),
+    ];
+    let route = Phone::new("127.0.0.1");
+    let mut script = r#"
+        function on_call(call)
+          local leg, why = call:dial({ "sip:one@ONE", "sip:two@TWO", "sip:three@THREE" }, 5000)
+          if not leg then call:hangup("rejected") end
+        end
+    "#
+    .to_owned();
+    for (name, desk) in ["ONE", "TWO", "THREE"].iter().zip(&desks) {
+        script = script.replace(name, &desk.sip_address().to_string());
+    }
+    let server = Server::start_with_modules(
+        route.sip_address(),
+        38_300,
+        Admission::default(),
+        move || vec![Box::new(script::Script::load(&script, "test.lua").unwrap())],
+    );
+    let calling = Calling::start(&caller, server.address, "all-1@test", "4100");
+    // All three are called; the first is busy at once.
+    let (one, one_from) = desks[0].expect("INVITE sip:one@");
+    let (two, two_from) = rings(&desks[1], "two", "two1");
+    let (three, three_from) = rings(&desks[2], "three", "three1");
+    desks[0].send(
+        &response(&one, "486 Busy Here", Some("one1"), None, ""),
+        one_from,
+    );
+    desks[0].expect("ACK ");
+    caller.expect("SIP/2.0 180");
+    // The third answers: the second is cancelled, the caller answered.
+    answers(&desks[2], &three, three_from, "three1");
+    is_cancelled(&desks[1], &two, two_from, "two1");
+    let ok = calling.final_response();
+    assert!(ok.starts_with("SIP/2.0 200"), "{ok}");
+    calling.talk_and_hang_up(&ok, &desks[2]);
+    let stats = server.stop();
+    assert_eq!((stats.calls_answered, stats.calls_ended), (1, 1));
+}
+
+/// When every target of a list fails, `dial` gives the cause, and the
+/// script goes on with the same call.
+#[test]
+fn when_every_target_fails_the_script_hears_why_and_goes_on() {
+    let caller = Phone::new("127.0.0.1");
+    let desks = [Phone::new("127.0.0.1"), Phone::new("127.0.0.1")];
+    let third = Phone::new("127.0.0.1");
+    let route = Phone::new("127.0.0.1");
+    let script = r#"
+        function on_call(call)
+          local leg, why = call:dial({ "sip:one@ONE", "sip:two@TWO" }, 5000)
+          if leg then return end
+          if why == "busy" then call:dial("sip:three@THREE", 5000) end
+        end
+    "#
+    .replace("ONE", &desks[0].sip_address().to_string())
+    .replace("TWO", &desks[1].sip_address().to_string())
+    .replace("THREE", &third.sip_address().to_string());
+    let server = Server::start_with_modules(
+        route.sip_address(),
+        38_400,
+        Admission::default(),
+        move || vec![Box::new(script::Script::load(&script, "test.lua").unwrap())],
+    );
+    let calling = Calling::start(&caller, server.address, "none-1@test", "4100");
+    for (desk, user) in desks.iter().zip(["one", "two"]) {
+        let (invite, from) = desk.expect(&format!("INVITE sip:{user}@"));
+        desk.send(
+            &response(&invite, "486 Busy Here", Some(user), None, ""),
+            from,
+        );
+        desk.expect("ACK ");
+    }
+    let (invite, from) = third.expect("INVITE sip:three@");
+    answers(&third, &invite, from, "third1");
+    let ok = calling.final_response();
+    assert!(ok.starts_with("SIP/2.0 200"), "{ok}");
+    calling.talk_and_hang_up(&ok, &third);
+    let stats = server.stop();
+    assert_eq!((stats.calls_answered, stats.calls_ended), (1, 1));
+}

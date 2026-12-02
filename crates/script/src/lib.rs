@@ -22,16 +22,16 @@
 //! |---|---|
 //! | `call.id`, `call.from`, `call.to` | The call's number and its parties, each with `uri`, `user` and `host` |
 //! | `call.caller` | The caller's leg |
-//! | `call:dial(target, ms)` | For a new call: sends it on, as dialed with `call.to` or nothing, or to `"sip:user@address"`; waits for the answer and gives the callee's leg. With a time, `nil, "timeout"` when it is up, and the callee is given up |
-//! | `call:start(target)` | Starts the call to a target and comes back at once; what becomes of the callee comes from `call:wait` |
-//! | `call:giveup(cause)` | Gives the callee up, the one called or the one joined |
+//! | `call:dial(target, ms)` | For a new call: sends it on, as dialed with `call.to` or nothing, or to `"sip:user@address"`, or to a list of them called at once; waits for the answer and gives the leg of the callee that answered first. When none comes, `nil` and why, and the script goes on with the call; with a time, `nil, "timeout"` when it is up, and the callees are given up |
+//! | `call:start(target)` | Starts the call to a target, or a list, and comes back at once; what becomes of the callees comes from `call:wait` |
+//! | `call:giveup(cause)` | Gives the callees up, those called or the one joined |
 //! | `call:answer()` | The node answers the call itself; gives the caller's leg, or `nil` |
 //! | `call:hangup(cause)` | Ends the call; the cause is optional: `"normal"`, `"busy"`, `"no_answer"`, `"unreachable"`, `"rejected"`, `"not_acceptable"` |
 //! | `call:sleep(ms)` | Waits |
 //! | `call:wait(ms)` | Whatever comes next: `"key", key, leg`; or `"heard", sequence, leg` from a tones tool; or `"word", text, leg, module`; or of a callee `"ringing", nil, leg`, `"media", nil, leg`, `"answered", nil, leg` and `"gone", cause, leg`; or `"timeout"`. With no time it waits as long as it takes |
 //! | `call:alive()` | Whether the call is still there |
 //! | `call:set(name, value)`, `call:get(name)` | A variable of the call, which goes into its record (`vars`) |
-//! | `call:bridge(target, ms)` | Passes a call the node answered on to `"sip:user@address"` and returns when that is over: `true` and why the callee left, or `false` and why it did not come, `"timeout"` when the time for its answer is up |
+//! | `call:bridge(target, ms)` | Passes a call the node answered on to `"sip:user@address"`, or a list of them called at once, and returns when that is over: `true` and why the callee left, or `false` and why it did not come, `"timeout"` when the time for its answer is up |
 //! | `leg:tool(name, options)` | What the module of that name offers, on this leg |
 //! | `tool:word(text)`, `tool:wait(ms)` | A word to the tool's module, and its next word back or `nil` |
 //! | `tones:hear(ms)` | The next sequence heard, as `"4 7 1"`, or `nil` when the time is up |
@@ -49,6 +49,13 @@
 //! `answer`, `hangup`) holds the call: the caller has only its 100.
 //! After `HOLD_LIMIT` of the core, or when the script ends or fails
 //! without saying, the call goes by the node's route.
+//!
+//! **A call whose callees are all gone is the script's again.** When
+//! none of the targets of a call not answered yet comes, `dial` gives
+//! `nil` and why, and the script can try others in the same call. One
+//! that waits before it decides holds the call as above; one that ends
+//! or fails without deciding ends the call with the last callee's
+//! cause.
 //!
 //! **Ringing is told, never played.** A callee's ringing is `"ringing"`
 //! from `wait` and nothing is sent in its place; a callee's audio before
@@ -99,9 +106,8 @@
 //! and what its handlers kept, and an older version is let go when its
 //! last call ends. A word about no call goes to the newest.
 //!
-//! **Not here yet:** configuration by script, a list of targets tried
-//! at once, the check of the language subset, and the engine of our
-//! own.
+//! **Not here yet:** configuration by script, the check of the
+//! language subset, and the engine of our own.
 
 #![forbid(unsafe_code)]
 
@@ -149,7 +155,7 @@ enum Wanted {
     },
     Answer(u64),
     Hangup(u64, Cause),
-    Dial(u64, String),
+    Dial(u64, Vec<String>),
     GiveUp(u64, Cause),
     Hold(u64),
     Route(u64),
@@ -174,8 +180,8 @@ const CALLS: &str = r#"
 local yield = coroutine.yield
 local answer, hangup, word, alive, dial, giveup, route = answer, hangup, word, __alive, __dial, __giveup, __route
 local tgml = __tgml
-local tostring, type, error = tostring, type, error
-local concat, setmetatable, format = table.concat, setmetatable, string.format
+local tostring, type, error, ipairs = tostring, type, error, ipairs
+local concat, unpack, setmetatable, format = table.concat, table.unpack, setmetatable, string.format
 
 local Call = {}; Call.__index = Call
 local Leg = {}; Leg.__index = Leg
@@ -207,12 +213,24 @@ function Call:answer()
   end
   return self.caller
 end
--- Starts the call to a target and comes back at once: what becomes of
--- the callee comes from `wait`, as "ringing", "media", "answered" and
--- "gone".
+-- The targets of `start` and `bridge`: one, a party such as `call.to`,
+-- or a list of them, called at once.
+local function targets(target)
+  if type(target) == "table" and target.uri == nil then
+    local uris = {}
+    for place, each in ipairs(target) do
+      uris[place] = type(each) == "table" and each.uri or each
+    end
+    return unpack(uris)
+  end
+  return type(target) == "table" and target.uri or target
+end
+-- Starts the call to a target, or to a list at once, and comes back at
+-- once: what becomes of the callees comes from `wait`, as "ringing",
+-- "media", "answered" and "gone" (once, when none is left).
 function Call:start(target)
   if target ~= nil and target ~= self.to then
-    dial(self.id, type(target) == "table" and target.uri or target)
+    dial(self.id, targets(target))
   else
     -- As dialed, by the node's route: said for a call that is held.
     route(self.id)
@@ -222,12 +240,15 @@ end
 function Call:giveup(cause) giveup(self.id, cause) end
 function Call:dial(target, ms)
   self:start(target)
-  local number = yield("dial", ms)
+  local number, why = yield("dial", ms)
   if number == "timeout" then
     giveup(self.id, "no_answer")
+    -- Their end is waited for, so nothing of them is left over.
+    yield("dial", 5000)
     return nil, "timeout"
   end
-  return number and leg_of(self, number) or nil
+  if not number then return nil, why end
+  return leg_of(self, number)
 end
 function Call:hangup(cause) hangup(self.id, cause) end
 function Call:sleep(ms) yield("sleep", ms) end
@@ -247,7 +268,7 @@ function Call:set(name, value)
 end
 function Call:get(name) return self.vars[name] end
 function Call:bridge(target, ms)
-  dial(self.id, target)
+  dial(self.id, targets(target))
   local came, cause = yield("bridge", ms)
   if came == "timeout" then
     -- Given up; its end is waited for, so nothing of it is left over.
@@ -389,8 +410,10 @@ pub struct Script {
     now: Instant,
     /// The calls that started with `on_call` and have not ended.
     live: Rc<RefCell<HashSet<u64>>>,
-    /// The new calls held while their script decides where they go.
-    held: HashSet<u64>,
+    /// The calls held while their script decides where they go: new
+    /// ones, and with the last callee's cause those whose callees are
+    /// all gone.
+    held: HashMap<u64, Option<Cause>>,
 }
 
 /// The handlers by name, with the kind of signal each is for.
@@ -509,9 +532,11 @@ impl Script {
         globals.set("__alive", alive).map_err(problem)?;
         let wanted = words.clone();
         let dial = lua
-            .create_function(move |_, (call, target): (i64, String)| {
+            .create_function(move |_, (call, targets): (i64, mlua::Variadic<String>)| {
                 if let Ok(call) = u64::try_from(call) {
-                    wanted.borrow_mut().push(Wanted::Dial(call, target));
+                    wanted
+                        .borrow_mut()
+                        .push(Wanted::Dial(call, targets.into_iter().collect()));
                 }
                 Ok(())
             })
@@ -613,7 +638,7 @@ impl Script {
             serial: 0,
             now: Instant::now(),
             live,
-            held: HashSet::new(),
+            held: HashMap::new(),
         })
     }
 
@@ -644,7 +669,7 @@ impl Script {
                 Wanted::Answer(call)
                 | Wanted::Hangup(call, _)
                 | Wanted::Dial(call, _)
-                | Wanted::Route(call) => self.held.remove(call),
+                | Wanted::Route(call) => self.held.remove(call).is_some(),
                 _ => false,
             };
             match wanted {
@@ -656,7 +681,10 @@ impl Script {
                 } => actions.word(&to, call, leg, &text),
                 Wanted::Answer(call) => actions.answer_call(call),
                 Wanted::Hangup(call, cause) => actions.end_call(call, cause),
-                Wanted::Dial(call, target) => actions.dial(call, &target),
+                Wanted::Dial(call, targets) => {
+                    let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+                    actions.dial_all(call, &targets);
+                }
                 Wanted::GiveUp(call, cause) => actions.end_callee(call, cause),
                 Wanted::Hold(call) => actions.hold_call(call),
                 Wanted::Route(call) if held => actions.route_call(call),
@@ -706,7 +734,7 @@ impl Script {
         let mut wanted = self.words.borrow_mut();
         if self.running.contains_key(&call) && !wanted.iter().any(|wanted| wanted.decides(call)) {
             wanted.push(Wanted::Hold(call));
-            self.held.insert(call);
+            self.held.insert(call, None);
         }
         Ok(())
     }
@@ -823,9 +851,14 @@ impl Script {
         if answered && !hung_up && self.live.borrow().contains(&call) {
             wanted.push(Wanted::Hangup(call, Cause::Normal));
         }
-        // A call it held and said nothing of goes by the node's route.
-        if self.held.contains(&call) && !wanted.iter().any(|wanted| wanted.decides(call)) {
-            wanted.push(Wanted::Route(call));
+        // A call it held and said nothing of goes by the node's route,
+        // or ends with its last callee's cause where they are all gone.
+        if !wanted.iter().any(|wanted| wanted.decides(call)) {
+            match self.held.get(&call) {
+                Some(None) => wanted.push(Wanted::Route(call)),
+                Some(Some(cause)) => wanted.push(Wanted::Hangup(call, *cause)),
+                None => {}
+            }
         }
     }
 
@@ -913,25 +946,53 @@ impl Script {
                 self.held.remove(&call);
             }
             Kind::CalleeAnswered | Kind::CalleeEnded => {
-                let waits = self
-                    .running
-                    .get(&call)
-                    .is_some_and(|running| matches!(running.wait, Wait::Bridge));
-                if !waits {
-                    // Of a callee the script started (`call:start`).
+                let Some(running) = self.running.get(&call) else {
+                    return;
+                };
+                let (wait_bridge, wait_dial) = (
+                    matches!(running.wait, Wait::Bridge),
+                    matches!(running.wait, Wait::Dial),
+                );
+                // The node did not answer the call: its callees all gone,
+                // it is the script's to decide again.
+                let again = signal.kind == Kind::CalleeEnded && !running.answered;
+                let why = signal.cause.map(cause_name).unwrap_or("normal");
+                if wait_bridge {
+                    let came = Value::Boolean(signal.kind == Kind::CalleeAnswered);
+                    match self.lua.create_string(why) {
+                        Ok(why) => {
+                            self.run(call, MultiValue::from_vec(vec![came, Value::String(why)]))
+                        }
+                        Err(error) => self.failed(&error),
+                    }
+                } else if wait_dial && signal.kind == Kind::CalleeEnded {
+                    // None of the targets came: `dial` gives why.
+                    match self.lua.create_string(why) {
+                        Ok(why) => self.run(
+                            call,
+                            MultiValue::from_vec(vec![Value::Nil, Value::String(why)]),
+                        ),
+                        Err(error) => self.failed(&error),
+                    }
+                } else {
+                    // Of callees the script started (`call:start`).
                     let answered = signal.kind == Kind::CalleeAnswered;
                     let kept = Kept::Callee {
                         what: if answered { "answered" } else { "gone" }.into(),
                         cause: signal.cause.filter(|_| !answered),
                         leg: signal.leg,
                     };
-                    return self.give(call, kept);
+                    self.give(call, kept);
                 }
-                let came = Value::Boolean(signal.kind == Kind::CalleeAnswered);
-                let why = signal.cause.map(cause_name).unwrap_or("normal");
-                match self.lua.create_string(why) {
-                    Ok(why) => self.run(call, MultiValue::from_vec(vec![came, Value::String(why)])),
-                    Err(error) => self.failed(&error),
+                // A script that waits without deciding holds the call.
+                let mut wanted = self.words.borrow_mut();
+                if again
+                    && self.running.contains_key(&call)
+                    && !wanted.iter().any(|wanted| wanted.decides(call))
+                {
+                    wanted.push(Wanted::Hold(call));
+                    self.held
+                        .insert(call, Some(signal.cause.unwrap_or(Cause::Normal)));
                 }
             }
             Kind::CalleeProgress => {

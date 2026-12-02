@@ -1701,6 +1701,9 @@ struct Orders {
     echoes: bool,
     /// Hold the next new call while this module decides (`hold_call`).
     hold_next: bool,
+    /// Hold a call whose callees are all gone, in answer to its
+    /// `Kind::CalleeEnded`, to try another target.
+    hold_on_gone: bool,
     /// What it decides for a call on the next turn: `route`, `answer`,
     /// `hold`, `busy`, or a target to dial.
     decides: Vec<(u64, &'static str)>,
@@ -1751,6 +1754,9 @@ impl Module for Probe {
         }
         if signal.kind == Kind::CallStarted && orders.hold_next {
             orders.hold_next = false;
+            actions.hold_call(signal.call.unwrap());
+        }
+        if signal.kind == Kind::CalleeEnded && orders.hold_on_gone {
             actions.hold_call(signal.call.unwrap());
         }
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
@@ -3807,4 +3813,61 @@ fn a_held_call_nobody_decides_goes_by_the_nodes_route() {
     h.advance(Duration::from_secs(2));
     let sent = h.sent();
     assert!(starting(&sent, "INVITE sip:4100@", callee()), "{sent:?}");
+}
+
+/// A call not answered yet whose callee is gone is told to the modules
+/// (`Kind::CalleeEnded`, with the callee's leg and cause). One that holds
+/// it in answer tries another target in the same call, and the caller
+/// hears nothing of the first; nobody deciding, it ends with the
+/// callee's cause after `HOLD_LIMIT`. Not held, it ends at once, as
+/// before.
+#[test]
+fn a_call_whose_callees_are_gone_may_be_held_to_try_another_target() {
+    let kinds = [Kind::CallStarted, Kind::CalleeEnded, Kind::CallEnded];
+    let target: SocketAddr = "192.0.2.77:5070".parse().unwrap();
+
+    // Held, and sent on to another target.
+    let (module, (seen, orders)) = probe(&kinds, Verdict::NotMine);
+    let mut h = Harness::with_modules(Signals::default(), vec![module]);
+    orders.borrow_mut().hold_on_gone = true;
+    let ours = start_call(&mut h, &[]);
+    h.receive(&response(&ours, "486 Busy Here", "b1", &[], ""), callee());
+    assert!(!starting(&h.sent(), "SIP/2.0 486", caller()));
+    assert_eq!(kinds_of(&seen), [Kind::CallStarted, Kind::CalleeEnded]);
+    assert_eq!(
+        (seen.borrow()[1].leg, seen.borrow()[1].cause),
+        (Some(1), Some(Cause::Busy))
+    );
+    let call = seen.borrow()[0].call.unwrap();
+    orders
+        .borrow_mut()
+        .decides
+        .push((call, "sip:unit@192.0.2.77:5070"));
+    h.turn();
+    let sent = h.sent();
+    assert!(starting(&sent, "INVITE sip:unit@", target), "{sent:?}");
+    assert!(!starting(&sent, "SIP/2.0 486", caller()));
+
+    // Held, and nobody decides.
+    let (module, (seen, orders)) = probe(&kinds, Verdict::NotMine);
+    let mut h = Harness::with_modules(Signals::default(), vec![module]);
+    orders.borrow_mut().hold_on_gone = true;
+    let ours = start_call(&mut h, &[]);
+    h.receive(&response(&ours, "486 Busy Here", "b1", &[], ""), callee());
+    h.advance(sip_server::HOLD_LIMIT - Duration::from_secs(1));
+    assert!(!starting(&h.sent(), "SIP/2.0 486", caller()));
+    h.advance(Duration::from_secs(2));
+    assert!(starting(&h.sent(), "SIP/2.0 486", caller()));
+    assert_eq!(seen.borrow().last().unwrap().cause, Some(Cause::Busy));
+
+    // Not held: the call ends at once with the callee's cause.
+    let (module, (seen, _)) = probe(&kinds, Verdict::NotMine);
+    let mut h = Harness::with_modules(Signals::default(), vec![module]);
+    let ours = start_call(&mut h, &[]);
+    h.receive(&response(&ours, "486 Busy Here", "b1", &[], ""), callee());
+    assert!(starting(&h.sent(), "SIP/2.0 486", caller()));
+    assert_eq!(
+        kinds_of(&seen),
+        [Kind::CallStarted, Kind::CalleeEnded, Kind::CallEnded]
+    );
 }

@@ -4,9 +4,13 @@
 //! actions, as in the dialog layer. Media work goes through the `Media` trait,
 //! which the relay implements.
 //!
-//! - A call holds a list of legs, not a pair. In 1A it relays between one
+//! - A call holds a list of legs, not a pair. It relays between one
 //!   caller and one callee at a time; listeners and more parties are added on
 //!   this base later.
+//! - Several callees may be called at once. The first to answer is joined,
+//!   and the others are cancelled. The caller hears one callee's early
+//!   media at a time: the first to send it, and when that one is gone,
+//!   another that sent it meanwhile.
 //! - Each leg holds a list of streams. Only audio is relayed; other streams
 //!   keep their place and are refused.
 //! - The callee gets the caller's offer with our addresses and our keys, and
@@ -135,6 +139,9 @@ struct Leg {
     /// with its number; one the media side has is here by number alone.
     /// Empty, and no allocation, for a leg nobody listens to.
     listens: Vec<(u32, Option<Box<dyn Stage>>)>,
+    /// A callee's answer for early media while another callee's is
+    /// carried to the caller: carried in its turn if that one goes.
+    early: Option<Description>,
 }
 
 /// One call.
@@ -159,6 +166,8 @@ pub struct Call {
     /// The call was answered here: this node is its far end, and the
     /// caller is its only leg.
     here: bool,
+    /// The callee that ended last.
+    gone: Option<LegId>,
     cause: Option<Cause>,
 }
 
@@ -180,6 +189,7 @@ impl Call {
             bridged: None,
             transcoded: Vec::new(),
             here: false,
+            gone: None,
             cause: None,
         }
     }
@@ -388,6 +398,7 @@ impl Call {
             codecs: Vec::new(),
             offered: false,
             listens: Vec::new(),
+            early: None,
         });
         self.legs.len() - 1
     }
@@ -432,8 +443,42 @@ impl Call {
             })
     }
 
+    /// Whether a callee can be dialed now: after `Action::Route`; beside
+    /// callees that are still being called, none of which has answered;
+    /// or for a call the node answered, when no callee is joined to it.
+    pub fn can_dial(&self) -> bool {
+        if self.here {
+            return self.state == CallState::Active
+                && !self
+                    .legs
+                    .iter()
+                    .any(|leg| leg.role == Role::Callee && leg.state == LegState::Active);
+        }
+        match self.state {
+            CallState::Routing => true,
+            CallState::Connecting | CallState::Early => self.trying(None),
+            _ => false,
+        }
+    }
+
+    /// The callee that ended last, the one whose cause `Action::Route`
+    /// or `Action::Left` gives.
+    pub fn last_gone(&self) -> Option<LegId> {
+        self.gone
+    }
+
+    /// Whether a callee other than `except` is still being called.
+    fn trying(&self, except: Option<LegId>) -> bool {
+        self.legs.iter().enumerate().any(|(index, leg)| {
+            Some(index) != except
+                && leg.role == Role::Callee
+                && matches!(leg.state, LegState::Connecting | LegState::Early)
+        })
+    }
+
     /// Dials a callee added after `Action::Route`, or after `answer` to
-    /// pass the call on (`Action::Joined`, `Action::Left`). `family` is the address
+    /// pass the call on (`Action::Joined`, `Action::Left`), or beside
+    /// callees still being called (`can_dial`). `family` is the address
     /// family the target is reached over, which its media uses too.
     pub fn dial<M: Media>(
         &mut self,
@@ -442,10 +487,9 @@ impl Call {
         media: &mut M,
         out: &mut Vec<Action>,
     ) {
-        // After `Action::Route`; or for a call the node answered, to pass
-        // it on.
-        let passing_on = self.can_pass_on();
-        if !(self.state == CallState::Routing || passing_on)
+        // For a call the node answered, the caller's call goes on.
+        let passing_on = self.here;
+        if !self.can_dial()
             || self.role(callee) != Some(Role::Callee)
             || self.leg_state(callee) != Some(LegState::New)
         {
@@ -473,15 +517,17 @@ impl Call {
                 }
                 out.push(Action::Leg(callee, Command::Start(Some(offer))));
             }
-            Err(error) if passing_on => {
-                self.release(callee, media);
-                self.legs[callee].state = LegState::Ended;
-                out.push(Action::Left(callee, cause_of(error)));
-            }
             Err(error) => {
                 self.release(callee, media);
                 self.legs[callee].state = LegState::Ended;
-                self.finish(cause_of(error), media, out);
+                self.gone = Some(callee);
+                if self.trying(None) {
+                    // The others called beside it go on.
+                } else if passing_on {
+                    out.push(Action::Left(callee, cause_of(error)));
+                } else {
+                    self.finish(cause_of(error), media, out);
+                }
             }
         }
     }
@@ -721,6 +767,12 @@ impl Call {
             let Some(answer) = answer else {
                 return out.push(Action::Progress(callee, false));
             };
+            if self.bridged.is_some_and(|leg| leg != callee) {
+                // Another callee's early media is carried; this one's
+                // waits.
+                self.legs[callee].early = Some(answer);
+                return out.push(Action::Progress(callee, false));
+            }
             if self.bridged != Some(callee) {
                 if let Err(cause) = self.connect(callee, &answer, media) {
                     out.push(Action::Leg(callee, Command::End(cause)));
@@ -733,6 +785,14 @@ impl Call {
         // we can use without PRACK (RFC 3261 13.2.1).
         let answer = answer.filter(|_| self.offerer.is_some());
         let early = match answer {
+            Some(answer) if self.bridged.is_some_and(|leg| leg != callee) => {
+                // Another callee's early media is carried; this one's
+                // waits, and the caller keeps the answer it has.
+                self.legs[callee].early = Some(answer);
+                out.push(Action::Progress(callee, false));
+                let early = self.caller_answer().cloned();
+                return out.push(Action::Leg(caller, Command::Provisional(early)));
+            }
             Some(answer) if self.bridged != Some(callee) => {
                 match self.connect(callee, &answer, media) {
                     Ok(()) => {
@@ -792,23 +852,33 @@ impl Call {
                 }
             }
         }
+        self.legs[callee].state = LegState::Active;
+        self.cancel_others(callee, media, out);
         if self.here {
             // The caller has its answer, from the node.
-            self.legs[callee].state = LegState::Active;
             return out.push(Action::Joined(callee));
         }
-        self.legs[callee].state = LegState::Active;
         self.legs[caller].state = LegState::Active;
         self.state = CallState::Active;
-        // Other callees still trying lose.
-        for (index, leg) in self.legs.iter_mut().enumerate() {
-            if leg.role == Role::Callee && index != callee && leg.state != LegState::Ended {
-                leg.state = LegState::Ended;
-                out.push(Action::Leg(index, Command::End(Cause::Cancelled)));
-            }
-        }
         let answer = self.caller_answer().cloned().unwrap_or_default();
         out.push(Action::Leg(caller, Command::Answer(answer)));
+    }
+
+    /// The callees still being called beside `winner`, which answered,
+    /// lose: they are cancelled and their media released.
+    fn cancel_others<M: Media>(&mut self, winner: LegId, media: &mut M, out: &mut Vec<Action>) {
+        for index in 0..self.legs.len() {
+            let leg = &mut self.legs[index];
+            if index != winner
+                && leg.role == Role::Callee
+                && matches!(leg.state, LegState::Connecting | LegState::Early)
+            {
+                leg.state = LegState::Ended;
+                leg.early = None;
+                out.push(Action::Leg(index, Command::End(Cause::Cancelled)));
+                self.release(index, media);
+            }
+        }
     }
 
     /// A late offer: the callee's 2xx carried the offer. We offer its relayed
@@ -832,6 +902,7 @@ impl Call {
         self.legs[callee].remote = Some(offer.clone());
         self.offer = offer;
         self.legs[callee].state = LegState::Active;
+        self.cancel_others(callee, media, out);
         self.legs[caller].state = LegState::Active;
         self.state = CallState::Active;
         if self.relayed.is_empty() {
@@ -887,16 +958,37 @@ impl Call {
             return self.finish(cause, media, out);
         }
         self.legs[callee].state = LegState::Ended;
+        self.legs[callee].early = None;
         self.release(callee, media);
+        self.gone = Some(callee);
         if self.bridged == Some(callee) {
             self.bridged = None;
+            self.carry_waiting_early(media, out);
         }
-        let others_trying = self.legs.iter().any(|leg| {
-            leg.role == Role::Callee && matches!(leg.state, LegState::Connecting | LegState::Early)
-        });
-        if !others_trying && matches!(self.state, CallState::Connecting | CallState::Early) {
+        if !self.trying(None) && matches!(self.state, CallState::Connecting | CallState::Early) {
             self.state = CallState::Routing;
             out.push(Action::Route(Some(cause)));
+        }
+    }
+
+    /// The early media of a callee still called, which waited while
+    /// another's was carried, is carried now that that one is gone.
+    fn carry_waiting_early<M: Media>(&mut self, media: &mut M, out: &mut Vec<Action>) {
+        let waiting = self.legs.iter().position(|leg| {
+            leg.role == Role::Callee
+                && matches!(leg.state, LegState::Connecting | LegState::Early)
+                && leg.early.is_some()
+        });
+        let Some(next) = waiting else { return };
+        let Some(answer) = self.legs[next].early.take() else {
+            return;
+        };
+        match self.connect(next, &answer, media) {
+            Ok(()) => out.push(Action::Progress(next, true)),
+            Err(cause) => {
+                out.push(Action::Leg(next, Command::End(cause)));
+                self.callee_ended(next, cause, media, out);
+            }
         }
     }
 
@@ -945,7 +1037,9 @@ impl Call {
         out: &mut Vec<Action>,
     ) {
         self.legs[callee].state = LegState::Ended;
+        self.legs[callee].early = None;
         self.release(callee, media);
+        self.gone = Some(callee);
         if self.bridged == Some(callee) {
             self.bridged = None;
             if let Some(caller) = self.caller() {
@@ -960,8 +1054,12 @@ impl Call {
                 }
             }
             self.transcoded.clear();
+            self.carry_waiting_early(media, out);
         }
-        out.push(Action::Left(callee, cause));
+        // Told once no callee is left: the others called beside it go on.
+        if !self.trying(None) {
+            out.push(Action::Left(callee, cause));
+        }
     }
 
     /// Joins an answer to the offer it answers: works out our answer to the

@@ -363,7 +363,8 @@ fn did(actions: &mut Actions) -> Vec<Did> {
         .map(|action| match action {
             Action::AnswerCall(call) => Did::Answer(call),
             Action::EndCall(call, cause) => Did::Hangup(call, cause),
-            Action::Dial { call, target } => Did::Dial(call, target),
+            // Several targets, with spaces between.
+            Action::Dial { call, targets } => Did::Dial(call, targets.join(" ")),
             Action::EndCallee(call, cause) => Did::GiveUp(call, cause),
             Action::HoldCall(call) => Did::Hold(call),
             Action::RouteCall(call) => Did::Route(call),
@@ -993,8 +994,8 @@ fn a_script_starts_a_callee_and_is_told_how_it_gets_on() {
 }
 
 /// A new call sent on with a time for the answer: when it is up the
-/// callee is given up, and the call goes the way of one whose callee
-/// did not answer.
+/// callee is given up, `dial` says so once it is gone, and the call goes
+/// the way of one whose callee did not answer.
 #[test]
 fn a_new_call_sent_on_has_a_time_for_its_answer() {
     let source = r##"
@@ -1007,6 +1008,9 @@ fn a_new_call_sent_on_has_a_time_for_its_answer() {
     assert_eq!(c.start(b"sip:4200@node"), []);
     assert_eq!(c.progress("ringing"), []);
     assert_eq!(c.after(15_000), [Did::GiveUp(42, Cause::NoAnswer)]);
+    assert!(c.lines.borrow().is_empty(), "not before it is gone");
+    // The script is over and holds nothing: the core ends the call.
+    assert_eq!(c.signal(&all_gone(1, Cause::NoAnswer)), []);
     assert_eq!(*c.lines.borrow(), ["nil timeout"]);
 
     // Answered in time: the callee's leg, and no time is up later.
@@ -1226,4 +1230,117 @@ fn the_manual_s_ringing_tone_plays_while_the_callee_rings() {
     );
     assert_eq!(c.after(3_000), [Did::Hangup(42, Cause::Busy)]);
     assert_eq!(c.script.errors(), 0);
+}
+
+/// The callees of a call are all gone: as the core tells it, once, with
+/// the leg and cause of the last.
+fn all_gone(leg: usize, cause: Cause) -> Signal<'static> {
+    Signal {
+        leg: Some(leg),
+        cause: Some(cause),
+        ..signal(Kind::CalleeEnded)
+    }
+}
+
+/// Several targets in one `dial`, all called at once. When none comes,
+/// `dial` gives why and the script goes on with the same call: one that
+/// waits before it decides holds the call, one that ends without
+/// deciding ends it with that cause, one that decides at once holds
+/// nothing.
+#[test]
+fn a_script_dials_several_targets_and_hears_why_when_none_comes() {
+    let mut c = Calling::new(
+        r#"
+        function on_call(call)
+          local leg, why = call:dial({ "sip:one@192.0.2.31", "sip:two@192.0.2.32" }, 20000)
+          log("first " .. tostring(leg) .. " " .. tostring(why))
+          if leg then return end
+          call:sleep(100)
+          leg = call:dial("sip:three@192.0.2.33")
+          log("second " .. tostring(leg))
+        end
+    "#,
+    );
+    assert_eq!(
+        c.start(b"sip:4200@node"),
+        [Did::Dial(
+            42,
+            "sip:one@192.0.2.31 sip:two@192.0.2.32".into()
+        )]
+    );
+    assert_eq!(c.signal(&all_gone(2, Cause::Busy)), [Did::Hold(42)]);
+    assert_eq!(*c.lines.borrow(), ["first nil busy"]);
+    assert_eq!(c.after(100), [Did::Dial(42, "sip:three@192.0.2.33".into())]);
+    c.signal(&Signal {
+        leg: Some(3),
+        ..signal(Kind::CallAnswered)
+    });
+    assert_eq!(c.lines.borrow()[1], "second 3");
+    assert_eq!(c.script.errors(), 0);
+
+    let mut c = Calling::new(
+        r#"
+        function on_call(call)
+          if not call:dial({ "sip:one@192.0.2.31", "sip:two@192.0.2.32" }) then
+            call:sleep(50)
+          end
+        end
+    "#,
+    );
+    c.start(b"sip:4200@node");
+    assert_eq!(c.signal(&all_gone(1, Cause::NoAnswer)), [Did::Hold(42)]);
+    assert_eq!(c.after(50), [Did::Hangup(42, Cause::NoAnswer)]);
+
+    let mut c = Calling::new(
+        r#"
+        function on_call(call)
+          if not call:dial("sip:one@192.0.2.31") then call:hangup("busy") end
+        end
+    "#,
+    );
+    c.start(b"sip:4200@node");
+    assert_eq!(
+        c.signal(&all_gone(1, Cause::Busy)),
+        [Did::Hangup(42, Cause::Busy)]
+    );
+}
+
+/// A time for the answer: when it is up every callee is given up, and
+/// `dial` gives `nil, "timeout"` once they are gone. `start` and
+/// `bridge` take a list too.
+#[test]
+fn a_dial_whose_time_is_up_gives_its_callees_up_and_says_timeout() {
+    let mut c = Calling::new(
+        r#"
+        function on_call(call)
+          local leg, why = call:dial({ "sip:one@192.0.2.31", "sip:two@192.0.2.32" }, 1000)
+          log(tostring(leg) .. " " .. why)
+          call:dial("sip:three@192.0.2.33")
+        end
+    "#,
+    );
+    c.start(b"sip:4200@node");
+    assert_eq!(c.after(1_000), [Did::GiveUp(42, Cause::NoAnswer)]);
+    assert_eq!(
+        c.signal(&all_gone(2, Cause::NoAnswer)),
+        [Did::Dial(42, "sip:three@192.0.2.33".into())]
+    );
+    assert_eq!(*c.lines.borrow(), ["nil timeout"]);
+
+    let mut c = Calling::new(
+        r#"
+        function on_call(call)
+          call:answer()
+          call:bridge({ "sip:one@192.0.2.31", "sip:two@192.0.2.32" })
+        end
+    "#,
+    );
+    assert_eq!(c.start(b"sip:4200@node"), [Did::Answer(42)]);
+    assert_eq!(
+        c.answered(),
+        [Did::Dial(
+            42,
+            "sip:one@192.0.2.31 sip:two@192.0.2.32".into()
+        )]
+    );
 }

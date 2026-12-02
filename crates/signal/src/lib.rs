@@ -96,9 +96,13 @@ pub enum Kind {
     /// and the callee answered: the two are joined. `leg` is the
     /// callee's, `wire_id` its name on the wire.
     CalleeAnswered,
-    /// The callee a call was passed on to is gone, before its answer or
-    /// after, with its `cause`; the call goes on with the caller alone.
-    /// `leg` is the callee's, or `None` where none could be dialed.
+    /// No callee of a call is left: the last one called is gone, before
+    /// its answer or after, with its `cause`. `leg` is that callee's, or
+    /// `None` where none could be dialed. Callees called together
+    /// (`Actions::dial_all`) are told of once, when the last is gone.
+    /// A call the node answered goes on with the caller alone. Another,
+    /// which has no answer yet, ends with that cause, unless a module
+    /// holds it in answer (`Actions::hold_call`) to try another target.
     CalleeEnded,
     /// A callee reports progress before its answer. `body` is
     /// the word for it: `ringing`, which is signalling alone, with no
@@ -355,15 +359,19 @@ pub enum Action {
     AnswerCall(u64),
     /// End this call, with this cause (`Actions::end_call`).
     EndCall(u64, Cause),
-    /// Pass a call the node answered on to a target (`Actions::dial`).
-    Dial { call: u64, target: String },
-    /// Give up the callee of this call (`Actions::end_callee`).
+    /// Call these targets for a call, all at once (`Actions::dial`,
+    /// `Actions::dial_all`).
+    Dial { call: u64, targets: Vec<String> },
+    /// Give up the callees of this call (`Actions::end_callee`).
     EndCallee(u64, Cause),
     /// Hold this new call while the module decides (`Actions::hold_call`).
     HoldCall(u64),
     /// Let a held call go by the node's route (`Actions::route_call`).
     RouteCall(u64),
 }
+
+/// The most targets called at once for one call (`Actions::dial_all`).
+pub const MOST_TARGETS: usize = 8;
 
 /// The actions of one module call.
 #[derive(Default)]
@@ -503,23 +511,42 @@ impl Actions {
     /// caller is told nothing and hears the node until then. What
     /// becomes of it comes as `Kind::CalleeAnswered` and
     /// `Kind::CalleeEnded`; when the callee is gone the call goes on
-    /// with the caller alone and can be passed on again. One callee at a
-    /// time. A target that cannot be dialed, or a call that is not the
-    /// node's to pass on, gets `Kind::CalleeEnded` with no leg.
+    /// with the caller alone and can be passed on again. A target that
+    /// cannot be dialed, or a call that is not the node's to pass on, gets
+    /// `Kind::CalleeEnded` with no leg.
     ///
     /// Asked in answer to a call's `Kind::CallStarted`, it says where
     /// the new call goes in place of the node's route: the caller is
     /// answered when the target answers, as for any call, and a target
-    /// that cannot be dialed ends the call as unreachable.
+    /// that cannot be dialed ends the call as unreachable. Asked in
+    /// answer to the `Kind::CalleeEnded` of a call not answered yet, or
+    /// while it is held for it, it tries the target in the same call.
+    ///
+    /// Asked again while callees of the call are still called, it calls
+    /// this one beside them (`dial_all`).
     pub fn dial(&mut self, call: u64, target: &str) {
+        self.dial_all(call, &[target]);
+    }
+
+    /// Calls several targets at once, each as `dial` calls one: the
+    /// first to answer is joined and the others are cancelled. The caller
+    /// hears one callee's early media at a time. A target that cannot be
+    /// dialed is left out; when none can be, it is as for `dial`. Up to
+    /// `MOST_TARGETS`; more are left out. `Kind::CalleeEnded` comes once,
+    /// when none is left.
+    pub fn dial_all(&mut self, call: u64, targets: &[&str]) {
         self.0.push(Action::Dial {
             call,
-            target: target.to_string(),
+            targets: targets
+                .iter()
+                .take(MOST_TARGETS)
+                .map(|target| target.to_string())
+                .collect(),
         });
     }
 
-    /// Gives up the callee of a call, the one being called or the one
-    /// joined: it is cancelled or hung up, with `cause` as for
+    /// Gives up the callees of a call: those being called, or the one
+    /// joined. Each is cancelled or hung up, with `cause` as for
     /// `end_call`. A call the node answered goes on with the caller
     /// alone (`Kind::CalleeEnded`); another goes the way it goes when
     /// its callee ends by itself. This is how a module sets its own
@@ -538,6 +565,11 @@ impl Actions {
     /// A call nobody decided for goes by the node's route after the
     /// core's limit, so a module cannot keep a call for ever. Nothing
     /// for a call that has gone somewhere already.
+    ///
+    /// Asked in answer to the `Kind::CalleeEnded` of a call not answered
+    /// yet, whose callees are all gone, it keeps that call from ending,
+    /// for the module to try another target the same way. Nobody deciding,
+    /// the call ends with the callee's cause after the core's limit.
     pub fn hold_call(&mut self, call: u64) {
         self.0.push(Action::HoldCall(call));
     }

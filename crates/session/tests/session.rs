@@ -1853,20 +1853,26 @@ fn a_call_passed_on_is_transcoded_where_the_callee_has_another_codec() {
     assert!(!media.transcodes.contains_key(&a));
 }
 
-/// A callee that does not answer, or refuses, leaves the caller with the
-/// node; and one still ringing is ended with the call.
+/// Callees that do not answer, or refuse, leave the caller with the
+/// node once none is left; and one still ringing is ended with the call.
 #[test]
 fn a_callee_that_does_not_come_leaves_the_caller_with_the_node() {
     let (mut call, mut media, caller, callee, _, _) = answered_here_and_dialed();
     let a = call.endpoints(caller)[0].id;
     let mut out = Vec::new();
-    // No second callee while one is tried.
+    // A second callee beside the one being called.
     let second = call.add_leg(Role::Callee);
     call.dial(second, Family::V4, &mut media, &mut out);
-    assert_eq!(out, []);
-    assert_eq!(call.leg_state(second), Some(LegState::New));
+    assert!(
+        matches!(&out[..], [Action::Leg(leg, Command::Start(Some(_)))] if *leg == second),
+        "{out:?}"
+    );
+    out.clear();
     call.event(callee, Event::Ended(Cause::Busy), &mut media, &mut out);
-    assert_eq!(out, [Action::Left(callee, Cause::Busy)]);
+    assert_eq!(out, [], "the second is still called");
+    call.event(second, Event::Ended(Cause::NoAnswer), &mut media, &mut out);
+    assert_eq!(out, [Action::Left(second, Cause::NoAnswer)]);
+    assert_eq!(call.last_gone(), Some(second));
     assert_eq!(call.state(), CallState::Active);
     assert_eq!(media.live, [a]);
 
@@ -1880,8 +1886,6 @@ fn a_callee_that_does_not_come_leaves_the_caller_with_the_node() {
         out,
         [
             Action::Leg(caller, Command::End(Cause::Normal)),
-            // The one that was never dialed, as any leg not ended.
-            Action::Leg(second, Command::End(Cause::Normal)),
             Action::Leg(next, Command::End(Cause::Normal)),
             Action::Done(Cause::Normal)
         ]
@@ -1953,4 +1957,234 @@ fn progress_is_told_and_a_callee_given_up_asks_for_another_target() {
             Action::Route(Some(Cause::NoAnswer))
         ]
     );
+}
+
+/// One more callee dialed beside those of a `setup()` call, with the SIP
+/// side that wrote its offer.
+fn dial_another(call: &mut Call, media: &mut FakeMedia, id: u64) -> (usize, SipMedia) {
+    let mut out = Vec::new();
+    let callee = call.add_leg(Role::Callee);
+    call.dial(callee, Family::V4, media, &mut out);
+    let commands = legs_commands(&out);
+    let [(leg, Command::Start(Some(offer)))] = &commands[..] else {
+        panic!("{out:?}")
+    };
+    assert_eq!(*leg, callee);
+    let mut sip = SipMedia::new(id);
+    sip.write_offer(offer);
+    (callee, sip)
+}
+
+/// Several callees are called at once. One that fails while others are
+/// still called changes nothing for the caller; the first to answer is
+/// joined, and the others are cancelled and their media released.
+#[test]
+fn several_callees_are_called_at_once_and_the_first_to_answer_wins() {
+    let mut s = setup();
+    let (second, _) = dial_another(&mut s.call, &mut s.media, 3);
+    let (third, mut third_sip) = dial_another(&mut s.call, &mut s.media, 4);
+    assert_eq!(s.call.state(), CallState::Connecting);
+    assert_eq!(
+        s.media.live.len(),
+        4,
+        "the caller's and one for each callee"
+    );
+
+    let mut out = Vec::new();
+    s.call
+        .event(second, Event::Ended(Cause::Busy), &mut s.media, &mut out);
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(s.media.live.len(), 3, "the busy callee's media is released");
+
+    s.call
+        .event(third, Event::Progress(None), &mut s.media, &mut out);
+    assert_eq!(
+        out,
+        [
+            Action::Progress(third, false),
+            Action::Leg(s.caller, Command::Provisional(None))
+        ]
+    );
+    out.clear();
+    let answer = third_sip
+        .read_answer(peer_answer(50_004, PEER_KEY).as_bytes())
+        .unwrap();
+    s.call
+        .event(third, Event::Answered(answer), &mut s.media, &mut out);
+    let commands = legs_commands(&out);
+    assert!(
+        matches!(
+            &commands[..],
+            [(first, Command::End(Cause::Cancelled)), (caller, Command::Answer(_))]
+                if *first == s.callee && *caller == s.caller
+        ),
+        "{out:?}"
+    );
+    assert_eq!(s.call.state(), CallState::Active);
+    assert_eq!(
+        s.media.live.len(),
+        2,
+        "the cancelled callee's media is released"
+    );
+    assert_eq!(s.call.leg_state(s.callee), Some(LegState::Ended));
+}
+
+/// When the last of several callees fails, the call asks for another
+/// target, with the cause of that one, and names its leg.
+#[test]
+fn when_no_callee_is_left_the_call_asks_for_a_target_and_names_the_last() {
+    let mut s = setup();
+    let (second, _) = dial_another(&mut s.call, &mut s.media, 3);
+    let mut out = Vec::new();
+    s.call
+        .leave(s.callee, Cause::NoAnswer, &mut s.media, &mut out);
+    assert_eq!(out, [Action::Leg(s.callee, Command::End(Cause::NoAnswer))]);
+    assert_eq!(s.call.last_gone(), Some(s.callee));
+    out.clear();
+    s.call
+        .event(second, Event::Ended(Cause::Busy), &mut s.media, &mut out);
+    assert_eq!(out, [Action::Route(Some(Cause::Busy))]);
+    assert_eq!(s.call.last_gone(), Some(second));
+    assert_eq!(s.call.state(), CallState::Routing);
+    assert_eq!(s.media.live.len(), 1, "only the caller's media is left");
+}
+
+/// The caller hears one callee's early media at a time: the first that
+/// sends it. Another's waits, and is carried when the first is gone.
+#[test]
+fn one_callees_early_media_is_carried_and_another_takes_over_when_it_goes() {
+    let mut s = setup();
+    let (second, mut second_sip) = dial_another(&mut s.call, &mut s.media, 3);
+    let a = s.call.endpoints(s.caller)[0].id;
+    let b1 = s.call.endpoints(s.callee)[0].id;
+    let b2 = s.call.endpoints(second)[0].id;
+
+    let mut out = Vec::new();
+    let early = s
+        .callee_sip
+        .read_answer(peer_answer(50_000, PEER_KEY).as_bytes())
+        .unwrap();
+    s.call.event(
+        s.callee,
+        Event::Progress(Some(early)),
+        &mut s.media,
+        &mut out,
+    );
+    let commands = legs_commands(&out);
+    let [(_, Command::Provisional(Some(fixed)))] = &commands[..] else {
+        panic!("{out:?}")
+    };
+    let fixed = fixed.clone();
+    assert_eq!(s.media.bridges.last(), Some(&(a, b1)));
+
+    out.clear();
+    let second_early = second_sip
+        .read_answer(peer_answer(50_002, PEER_KEY).as_bytes())
+        .unwrap();
+    s.call.event(
+        second,
+        Event::Progress(Some(second_early.clone())),
+        &mut s.media,
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        [
+            Action::Progress(second, false),
+            Action::Leg(s.caller, Command::Provisional(Some(fixed.clone())))
+        ],
+        "the caller keeps the answer it has"
+    );
+    assert_eq!(s.media.bridges.last(), Some(&(a, b1)), "not carried yet");
+
+    out.clear();
+    s.call.event(
+        s.callee,
+        Event::Ended(Cause::NoAnswer),
+        &mut s.media,
+        &mut out,
+    );
+    assert_eq!(out, [Action::Progress(second, true)]);
+    assert_eq!(s.media.bridges.last(), Some(&(a, b2)));
+
+    out.clear();
+    s.call.event(
+        second,
+        Event::Answered(second_early),
+        &mut s.media,
+        &mut out,
+    );
+    assert_eq!(
+        legs_commands(&out),
+        [(s.caller, Command::Answer(fixed))],
+        "the answer is the one the caller has"
+    );
+}
+
+/// With a late offer, the first callee's answer carries the offer: the
+/// others still called are cancelled.
+#[test]
+fn a_late_offer_to_several_callees_is_taken_from_the_first_to_answer() {
+    let mut media = FakeMedia::default();
+    let mut call = Call::new();
+    let caller = call.add_leg(Role::Caller);
+    let mut out = Vec::new();
+    call.event(caller, Event::Offer(None), &mut media, &mut out);
+    out.clear();
+    let first = call.add_leg(Role::Callee);
+    call.dial(first, Family::V4, &mut media, &mut out);
+    let second = call.add_leg(Role::Callee);
+    call.dial(second, Family::V4, &mut media, &mut out);
+    assert_eq!(
+        out,
+        [
+            Action::Leg(first, Command::Start(None)),
+            Action::Leg(second, Command::Start(None))
+        ]
+    );
+    out.clear();
+    let mut sip = SipMedia::new(3);
+    let offer = sip
+        .read_offer(g711_sdp("desk", "192.0.2.20", 40_000, "8").as_bytes())
+        .unwrap();
+    call.event(second, Event::Answered(offer), &mut media, &mut out);
+    let commands = legs_commands(&out);
+    assert!(
+        matches!(
+            &commands[..],
+            [(cancelled, Command::End(Cause::Cancelled)), (to, Command::Answer(_))]
+                if *cancelled == first && *to == caller
+        ),
+        "{out:?}"
+    );
+    assert_eq!(call.leg_state(first), Some(LegState::Ended));
+}
+
+/// A call the node answered is passed on to several callees at once:
+/// one that fails while others are called is not told, the first to
+/// answer is joined, and the others are cancelled.
+#[test]
+fn a_call_the_node_answered_is_passed_on_to_several_and_the_first_to_answer_is_joined() {
+    let (mut call, mut media, _caller, first, _first_sip, _) = answered_here_and_dialed();
+    assert!(!call.can_pass_on(), "a callee is being called");
+    assert!(call.can_dial());
+    let (second, mut second_sip) = dial_another(&mut call, &mut media, 3);
+    let (third, _) = dial_another(&mut call, &mut media, 4);
+    let mut out = Vec::new();
+    call.event(first, Event::Ended(Cause::Busy), &mut media, &mut out);
+    assert!(out.is_empty(), "{out:?}");
+    let answer = second_sip
+        .read_answer(g711_sdp("desk", "192.0.2.20", 40_002, "8").as_bytes())
+        .unwrap();
+    call.event(second, Event::Answered(answer), &mut media, &mut out);
+    assert_eq!(
+        out,
+        [
+            Action::Leg(third, Command::End(Cause::Cancelled)),
+            Action::Joined(second)
+        ]
+    );
+    assert!(!call.can_dial(), "one is joined");
+    // Two endpoints for the caller's and the joined callee's audio.
+    assert_eq!(media.live.len(), 2);
 }

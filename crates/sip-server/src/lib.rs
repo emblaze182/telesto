@@ -53,7 +53,7 @@ pub use cores::{bind_udp, run_cores};
 use ident::Idents;
 use session::{
     cause_of_status, status_of_cause, Action as CallAction, Call, Cause, Command, Description,
-    Event, Family, LegId, Media, Reoffer, Role, SipMedia,
+    Event, Family, LegId, LegState, Media, Reoffer, Role, SipMedia,
 };
 pub use signals::Signals;
 pub use sip_dialog::SessionTimers;
@@ -483,6 +483,9 @@ struct SipLeg {
     forks: Vec<Fork>,
     /// For a callee: when Timer C runs out, moved on by each provisional.
     no_answer_at: Option<Instant>,
+    /// For a callee dialed at a module's word: the user of its target,
+    /// in place of the one the caller dialed.
+    user: Option<Box<[u8]>>,
 }
 
 /// One fork of a callee's INVITE, before the answer: a phone behind a
@@ -527,14 +530,20 @@ struct CallSlot {
     /// A module said the node answers this call itself: where
     /// the call would be routed, it is answered here.
     here: bool,
-    /// A module said where this new call goes, in place of the node's
-    /// route: the user and the address, or `None` inside for a
-    /// target that cannot be dialed.
-    target: Option<Option<(Box<[u8]>, SocketAddr)>>,
-    /// A module holds this new call while it decides where it goes
+    /// A module said where this call goes, in place of the node's
+    /// route: the user and the address of each target, all called at
+    /// once; empty where none of them can be dialed.
+    targets: Option<Vec<(Box<[u8]>, SocketAddr)>>,
+    /// A module holds this call while it decides where it goes
     /// (`Actions::hold_call`): it is not routed until the module says,
     /// or `HOLD_LIMIT` is over.
     held: bool,
+    /// When a hold ends, if the module has not decided by then.
+    hold_until: Option<Instant>,
+    /// Every callee of the call is gone before an answer, the last with
+    /// this cause: a module may try another target, and if none is
+    /// tried the call ends with it.
+    failed: Option<Cause>,
     /// Not answered and not over yet: counted in `Core::setup`.
     in_setup: bool,
     /// The call is over. Its slot stays only while a callee's INVITE still
@@ -995,7 +1004,7 @@ impl<T: Transport> Core<T> {
                 Due::NoAnswer(key, leg) => self.no_answer_timer(key, leg, media),
                 Due::CancelGiveUp(key, leg) => self.cancel_give_up(key, leg, media),
                 Due::SignalGiveUp(signal) => self.signal_give_up(signal, media),
-                Due::Held(key) => self.release_hold(key, media),
+                Due::Held(key) => self.hold_over(key, media),
             }
         }
         self.poll_modules(media);
@@ -1465,8 +1474,10 @@ impl<T: Transport> Core<T> {
                 hearers: Vec::new(),
                 ended_by: None,
                 here: false,
-                target: None,
+                targets: None,
                 held: false,
+                hold_until: None,
+                failed: None,
                 in_setup: true,
                 done: false,
             },
@@ -2068,82 +2079,146 @@ impl<T: Transport> Core<T> {
         self.call_actions(key, vec![CallAction::Route(None)], media);
     }
 
-    /// The node gives up the call's callee (`Actions::end_callee`).
+    /// The node gives up the call's callees, those being called or the
+    /// one joined (`Actions::end_callee`).
     pub(crate) fn end_callee<M: Media>(&mut self, key: u64, cause: Cause, media: &mut M) {
         let Some(slot) = self.calls.get_mut(&key).filter(|slot| !slot.done) else {
             return;
         };
-        let Some(callee) = slot.call.callee() else {
+        let callees: Vec<LegId> = (0..slot.legs.len())
+            .filter(|&leg| {
+                slot.call.role(leg) == Some(Role::Callee)
+                    && matches!(
+                        slot.call.leg_state(leg),
+                        Some(LegState::Connecting | LegState::Early | LegState::Active)
+                    )
+            })
+            .collect();
+        if callees.is_empty() {
             return;
-        };
+        }
         slot.ended_by = None;
         let mut out = Vec::new();
-        slot.call.leave(callee, cause, media, &mut out);
+        for callee in callees {
+            slot.call.leave(callee, cause, media, &mut out);
+        }
         self.call_actions(key, out, media);
     }
 
-    /// Passes a call the node answered on to `target`, a URI whose host
-    /// is an address (`Actions::dial`): a callee leg toward it,
-    /// over UDP, with the caller's From. Where that cannot be, the
-    /// modules are told the callee is gone.
-    pub(crate) fn dial_on<M: Media>(&mut self, key: u64, target: &[u8], media: &mut M) {
-        let user = user_of(target);
-        let host = target
-            .strip_prefix(b"sip:")
-            .map(|rest| match rest.iter().position(|&byte| byte == b'@') {
-                Some(at) => &rest[at + 1..],
-                None => rest,
-            })
-            .and_then(|host| core::str::from_utf8(host).ok())
-            .map(|host| host.split([';', '?', '>']).next().unwrap_or(host));
-        let address = host.and_then(|host| {
-            host.parse::<SocketAddr>().ok().or_else(|| {
-                let ip = host.trim_start_matches('[').trim_end_matches(']');
-                Some(SocketAddr::new(ip.parse().ok()?, 5060))
-            })
-        });
+    /// A held call's time is up (`HOLD_LIMIT`): one whose callees are all
+    /// gone ends with the last one's cause; a new one goes by the node's
+    /// route.
+    pub(crate) fn hold_over<M: Media>(&mut self, key: u64, media: &mut M) {
+        let Some(slot) = self.calls.get_mut(&key).filter(|slot| slot.waits()) else {
+            return;
+        };
+        if let Some(until) = slot.hold_until.filter(|&until| until > self.now) {
+            // Held again since: its own time.
+            let left = until - self.now;
+            return self.wheel.set(self.now, left, Due::Held(key));
+        }
+        match slot.failed {
+            Some(cause) => {
+                slot.held = false;
+                let mut out = Vec::new();
+                slot.call.end(cause, media, &mut out);
+                self.call_actions(key, out, media);
+            }
+            None => self.release_hold(key, media),
+        }
+    }
+
+    /// No callee of a call not answered yet is left: the last is `leg`,
+    /// or none could be dialed. The modules are told, and one may hold
+    /// the call to try another target (`Kind::CalleeEnded`); else it
+    /// ends with `cause`.
+    fn no_callee_left<M: Media>(
+        &mut self,
+        key: u64,
+        leg: Option<LegId>,
+        cause: Cause,
+        media: &mut M,
+        out: &mut Vec<CallAction>,
+    ) {
+        if let Some(slot) = self.calls.get_mut(&key) {
+            slot.failed = Some(cause);
+        }
+        self.callee_ended(key, leg, cause, media);
+        if let Some(slot) = self.calls.get_mut(&key) {
+            if !slot.done && slot.call.state() == session::CallState::Routing && !slot.held {
+                slot.call.end(cause, media, out);
+            }
+        }
+    }
+
+    /// Calls `targets` for a call, all at once (`Actions::dial`,
+    /// `Actions::dial_all`): each a URI whose host is an address, over
+    /// UDP, with the caller's From. For a new call, or one held, they are
+    /// where it goes; for one the node answered, they pass it on; beside
+    /// callees still called, they are called too. Targets that cannot be
+    /// dialed are left out; where none can be, the modules are told the
+    /// callee is gone.
+    pub(crate) fn dial_on<M: Media>(&mut self, key: u64, targets: &[String], media: &mut M) {
+        let reachable: Vec<(Box<[u8]>, SocketAddr)> = targets
+            .iter()
+            .take(signal::MOST_TARGETS)
+            .filter_map(|target| target_of(target.as_bytes()))
+            .filter(|(_, address)| self.advertise(Family::of(address.ip())).is_some())
+            .collect();
         // A new call, in answer to its start: where it goes when it is
         // routed, in a moment. Or one held for this, which goes now.
         if let Some(slot) = self.calls.get_mut(&key) {
             let new = slot.call.state() == session::CallState::New;
             if !slot.done && (new || slot.waits()) {
-                slot.target = Some(
-                    address
-                        .filter(|_| plain_user(user))
-                        .map(|at| (user.into(), at)),
-                );
+                slot.targets.get_or_insert_with(Vec::new).extend(reachable);
                 if !new {
                     self.release_hold(key, media);
                 }
                 return;
             }
         }
-        let family = address.map(|address| Family::of(address.ip()));
-        let fits = plain_user(user)
-            && family.is_some_and(|family| self.advertise(family).is_some())
-            && self
-                .calls
-                .get(&key)
-                .is_some_and(|slot| !slot.done && slot.call.can_pass_on());
-        let (Some(address), Some(family), true) = (address, family, fits) else {
-            return self.callee_ended(key, None, Cause::Unreachable, media);
+        let Some(slot) = self.calls.get(&key).filter(|slot| !slot.done) else {
+            return;
         };
+        if reachable.is_empty() || !slot.call.can_dial() {
+            // Told only where no callee is called: the others go on.
+            if slot.call.callee().is_none() {
+                self.callee_ended(key, None, Cause::Unreachable, media);
+            }
+            return;
+        }
+        let mut out = Vec::new();
+        for (user, address) in reachable {
+            self.add_callee(key, user, address, media, &mut out);
+        }
+        self.call_actions(key, out, media);
+    }
+
+    /// A callee leg toward `address`, with `user` in its INVITE, dialed.
+    fn add_callee<M: Media>(
+        &mut self,
+        key: u64,
+        user: Box<[u8]>,
+        address: SocketAddr,
+        media: &mut M,
+        out: &mut Vec<CallAction>,
+    ) {
         let tag = self.idents.token();
         let Some(slot) = self.calls.get_mut(&key) else {
             return;
         };
-        slot.dial.user = user.into();
         let callee = slot.call.add_leg(Role::Callee);
-        slot.legs.push(SipLeg::new(
+        let mut leg = SipLeg::new(
             SipMedia::new(random_u64()),
             Flow::udp(address),
             tag,
             Box::default(),
             None,
-        ));
-        let mut out = Vec::new();
-        slot.call.dial(callee, family, media, &mut out);
-        self.call_actions(key, out, media);
+        );
+        leg.user = Some(user);
+        slot.legs.push(leg);
+        slot.failed = None;
+        slot.call.dial(callee, Family::of(address.ip()), media, out);
     }
 
     fn call_actions<M: Media>(&mut self, key: u64, mut out: Vec<CallAction>, media: &mut M) {
@@ -2154,9 +2229,12 @@ impl<T: Transport> Core<T> {
                     if self
                         .calls
                         .get(&key)
-                        .is_some_and(|slot| slot.held && !slot.here && slot.target.is_none()) =>
+                        .is_some_and(|slot| slot.held && !slot.here && slot.targets.is_none()) =>
                 {
                     // A module decides, in its own time; not for ever.
+                    if let Some(slot) = self.calls.get_mut(&key) {
+                        slot.hold_until = Some(self.now + HOLD_LIMIT);
+                    }
                     self.wheel.set(self.now, HOLD_LIMIT, Due::Held(key));
                 }
                 CallAction::Route(None) if self.calls.get(&key).is_some_and(|slot| slot.here) => {
@@ -2166,26 +2244,28 @@ impl<T: Transport> Core<T> {
                     }
                 }
                 CallAction::Route(None) => {
-                    // Where a module said, or the node's one route.
-                    let chosen = self.calls.get_mut(&key).and_then(|slot| slot.target.take());
-                    let route = match chosen {
-                        Some(Some((user, address))) => {
-                            if let Some(slot) = self.calls.get_mut(&key) {
-                                slot.dial.user = user;
-                            }
-                            Flow::udp(address)
+                    // Where a module said, all at once, or the node's one
+                    // route.
+                    let chosen = self
+                        .calls
+                        .get_mut(&key)
+                        .and_then(|slot| slot.targets.take());
+                    if let Some(targets) = chosen {
+                        if targets.is_empty() {
+                            self.no_callee_left(key, None, Cause::Unreachable, media, &mut out);
                         }
-                        Some(None) => {
-                            out.push(CallAction::Route(Some(Cause::Unreachable)));
-                            index += 1;
-                            continue;
+                        for (user, address) in targets {
+                            self.add_callee(key, user, address, media, &mut out);
                         }
-                        None => self.route(),
-                    };
+                        index += 1;
+                        continue;
+                    }
+                    let route = self.route();
                     let family = Family::of(route.peer.ip());
                     if self.advertise(family).is_none() {
-                        out.push(CallAction::Route(Some(Cause::Unreachable)));
+                        self.no_callee_left(key, None, Cause::Unreachable, media, &mut out);
                     } else if let Some(slot) = self.calls.get_mut(&key) {
+                        slot.failed = None;
                         let callee = slot.call.add_leg(Role::Callee);
                         slot.legs.push(SipLeg::new(
                             SipMedia::new(random_u64()),
@@ -2198,10 +2278,9 @@ impl<T: Transport> Core<T> {
                     }
                 }
                 CallAction::Route(Some(cause)) => {
-                    // No other target to try.
-                    if let Some(slot) = self.calls.get_mut(&key) {
-                        slot.call.end(cause, media, &mut out);
-                    }
+                    // No callee is left before an answer.
+                    let gone = self.calls.get(&key).and_then(|slot| slot.call.last_gone());
+                    self.no_callee_left(key, gone, cause, media, &mut out);
                 }
                 CallAction::Leg(leg, command) => self.command(key, leg, command, media),
                 CallAction::Joined(leg) => self.callee_answered(key, leg, media),
@@ -2469,7 +2548,10 @@ impl<T: Transport> Core<T> {
         };
         let target = slot.legs[leg].peer;
         let tag = slot.legs[leg].tag.clone();
-        let user = slot.dial.user.clone();
+        let user = slot.legs[leg]
+            .user
+            .clone()
+            .unwrap_or_else(|| slot.dial.user.clone());
         let from_uri = slot.dial.from.clone();
         let max_forwards = slot.dial.max_forwards;
         let host = self.host_port(target);
@@ -3279,6 +3361,7 @@ impl SipLeg {
             held: std::collections::VecDeque::new(),
             forks: Vec::new(),
             no_answer_at: None,
+            user: None,
         }
     }
 }
@@ -3448,6 +3531,28 @@ fn leading_number(value: &[u8]) -> Option<u32> {
 }
 
 /// The user part of a SIP URI, or nothing.
+/// The user and the address of a target a module gives, `sip:user@host`
+/// or `sip:host` with an address for its host and a port or 5060; `None`
+/// for one that is not so.
+fn target_of(target: &[u8]) -> Option<(Box<[u8]>, SocketAddr)> {
+    let user = user_of(target);
+    if !plain_user(user) {
+        return None;
+    }
+    let rest = target.strip_prefix(b"sip:")?;
+    let host = match rest.iter().position(|&byte| byte == b'@') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
+    };
+    let host = core::str::from_utf8(host).ok()?;
+    let host = host.split([';', '?', '>']).next().unwrap_or(host);
+    let address = host.parse::<SocketAddr>().ok().or_else(|| {
+        let ip = host.trim_start_matches('[').trim_end_matches(']');
+        Some(SocketAddr::new(ip.parse().ok()?, 5060))
+    })?;
+    Some((user.into(), address))
+}
+
 fn user_of(uri: &[u8]) -> &[u8] {
     let rest = uri
         .strip_prefix(b"sips:")

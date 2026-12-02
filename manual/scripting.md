@@ -73,13 +73,27 @@ end
 ### 2. Try one target, then another
 
 `dial` takes a time in milliseconds. When the time is up, the callee is
-given up and `dial` returns `nil, "timeout"`.
+given up and `dial` returns `nil, "timeout"`. A callee that refuses
+makes it return `nil` and why, such as `"busy"`. Either way the script
+goes on with the same call, and the caller has heard nothing of the
+first target.
 
 ```lua
 function on_call(call)
   if call:dial("sip:desk@192.0.2.30", 15000) then return end
   if call:dial("sip:backup@192.0.2.31", 15000) then return end
   call:hangup("no_answer")
+end
+```
+
+Or call several targets at once: the first to answer gets the call, and
+the others are cancelled.
+
+```lua
+function on_call(call)
+  local desks = { "sip:desk1@192.0.2.30", "sip:desk2@192.0.2.31", "sip:desk3@192.0.2.32" }
+  local leg, why = call:dial(desks, 20000)
+  if not leg then call:hangup(why == "timeout" and "no_answer" or why) end
 end
 ```
 
@@ -153,12 +167,24 @@ or that it ends. These are the ways to say it.
 | `call:dial(target)` | Sends the call to `"sip:user@address"` and waits for the answer. Returns the callee's leg |
 | `call:dial()` | Sends the call on as dialled, by `--route`, and waits for the answer |
 | `call:dial(target, ms)` | The same with a time limit. Returns `nil, "timeout"` when the callee did not answer in time |
-| `call:start(target)` | Starts the call to a target and returns at once. What becomes of it comes from `call:wait` |
+| `call:dial({target, target, ...}, ms)` | Calls all of them at once, up to 8. Returns the leg of the first to answer; the others are cancelled |
+| `call:start(target)` | Starts the call to a target, or a list, and returns at once. What becomes of it comes from `call:wait` |
 | `call:answer()` | telesto answers the call itself. Returns the caller's leg, or `nil` |
-| `call:bridge(target)` | For a call telesto answered: passes it on and returns when that is over |
+| `call:bridge(target)` | For a call telesto answered: passes it on, to one target or a list, and returns when that is over |
 | `call:bridge(target, ms)` | The same with a time for the callee to answer in |
-| `call:giveup(cause)` | Gives up the callee that is being called or is joined |
+| `call:giveup(cause)` | Gives up the callees that are being called, or the one joined |
 | `call:hangup(cause)` | Ends the call |
+
+When no target comes, `dial` returns `nil` and why: `"busy"`,
+`"no_answer"`, `"rejected"`, `"unreachable"`, or `"timeout"` when its
+time was up. Of several targets, why is that of the last to go. The
+script then decides again, as for a new call: it can dial other
+targets, hang up, or wait first (see [A call that is held](#a-call-that-is-held)).
+
+While several callees are called, the caller hears the early media of
+one at a time: of the first that sends it, and if that one goes, of
+another that sent it meanwhile. A target that cannot be dialled, such
+as one with no address for its host, is left out of a list.
 
 `bridge` returns two values:
 
@@ -180,6 +206,12 @@ one of the decisions above holds the call:
   script cannot lose a call by forgetting it.
 - A caller that gives up while held ends the call as usual.
 
+A call whose targets all failed is held the same way while the script
+decides what next. The one difference: a script that ends or fails
+without deciding, or 30 seconds without a decision, ends the call with
+the cause of the last target, and the caller is told so (busy, for
+example). It does not go by `--route` then.
+
 If your script only wants to watch a call that goes its normal way, say
 `call:dial()` first and wait afterwards.
 
@@ -196,7 +228,7 @@ long as it takes.
 | `"ringing", nil, leg` | The callee rings (signalling only) |
 | `"media", nil, leg` | The callee sends audio before its answer |
 | `"answered", nil, leg` | The callee answered |
-| `"gone", cause, leg` | The callee left, or did not come |
+| `"gone", cause, leg` | No callee is left: the last one left, or did not come. Several started together are told of once |
 | `"timeout"` | The time is up |
 
 Legs are objects and can be compared: `leg == call.caller` tells you
@@ -442,5 +474,4 @@ The language is Lua 5.4.
 - **A call telesto answered is hung up** when its script ends or fails.
 - **A new call whose script fails before deciding** goes by `--route`.
 
-Not built yet: settings in the script, and a list of targets tried at
-once.
+Not built yet: settings in the script.
