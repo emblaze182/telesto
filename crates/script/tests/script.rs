@@ -1093,3 +1093,126 @@ fn a_call_is_not_held_for_nothing_and_not_kept_by_a_script_that_is_over() {
     assert_eq!(c.ended(), []);
     assert_eq!(c.after(50), []);
 }
+
+/// A tone at the script's command: played toward a leg by the module
+/// `play` until the leg is quiet again or another tone takes its place.
+#[test]
+fn a_script_plays_a_tone_toward_a_leg_until_it_is_quiet() {
+    let mut c = Calling::new(
+        r#"
+        function on_call(call)
+          local caller = call:answer()
+          caller:play({ hertz = {425}, cadence = {1000, 4000} })
+          call:sleep(3000)
+          caller:play({ hertz = {440, 480} })
+          call:sleep(1000)
+          caller:quiet()
+          call:hangup("busy")
+        end
+        "#,
+    );
+    let play = |text: &str| Did::Word("play".into(), Some(0), text.into());
+    assert_eq!(c.start(b"sip:4200@node"), [Did::Answer(42)]);
+    assert_eq!(c.answered(), [play("tone 425 1000 4000")]);
+    assert_eq!(c.after(3_000), [play("tone 440,480")]);
+    assert_eq!(
+        c.after(1_000),
+        [play("quiet"), Did::Hangup(42, Cause::Busy)]
+    );
+    assert_eq!(c.script.errors(), 0);
+}
+
+/// A tone the module could not play is a fault of the script, said
+/// where it is written: the script fails, as for any error.
+#[test]
+fn a_tone_that_cannot_be_played_is_an_error_of_the_script() {
+    for tone in [
+        "{}",
+        "{ hertz = {} }",
+        "{ hertz = {120} }",
+        "{ hertz = {400, 500, 600, 700, 800} }",
+        "{ hertz = {425}, cadence = {1000} }",
+        "{ hertz = {425}, cadence = {5, 100} }",
+        "{ hertz = {'loud'} }",
+    ] {
+        let mut c = Calling::new(&format!(
+            "function on_call(call)\n  call.caller:play({tone})\nend\n"
+        ));
+        // It failed before it waited: the call goes its way.
+        assert_eq!(c.start(b"sip:4200@node"), [], "{tone}");
+        assert_eq!(c.script.errors(), 1, "{tone}");
+        let lines = c.lines.borrow();
+        // At the line of the script that asked.
+        assert!(lines[0].contains("test.lua\"]:2:"), "{tone}: {lines:?}");
+        // Saying what is wrong with the tone.
+        assert!(lines[0].contains("play: "), "{tone}: {lines:?}");
+    }
+}
+
+/// The manual's example of a tone: a ringing tone while the callee
+/// rings, quiet when it answers, and a busy tone when it does not.
+const RINGING: &str = r#"
+function on_call(call)
+  local caller = call:answer()
+  call:start("sip:desk@192.0.2.30")
+  while true do
+    local what = call:wait(30000)
+    if what == "ringing" then
+      caller:play({ hertz = {425}, cadence = {1000, 4000} })
+    elseif what == "media" then
+      caller:quiet()                  -- the callee's own audio comes
+    elseif what == "answered" then
+      caller:quiet()
+      repeat what = call:wait() until what == "gone"
+      return call:hangup()
+    else                              -- gone, or 30 s without news
+      call:giveup("no_answer")
+      caller:play({ hertz = {425}, cadence = {500, 500} })
+      call:sleep(3000)
+      return call:hangup("busy")
+    end
+  end
+end
+"#;
+
+#[test]
+fn the_manual_s_ringing_tone_plays_while_the_callee_rings() {
+    let play = |text: &str| Did::Word("play".into(), Some(0), text.into());
+    let callee = |kind: Kind, body: &'static [u8]| Signal {
+        leg: Some(1),
+        body,
+        cause: (kind == Kind::CalleeEnded).then_some(Cause::Normal),
+        ..signal(kind)
+    };
+    // It answers.
+    let mut c = Calling::new(RINGING);
+    assert_eq!(c.start(b"sip:4200@node"), [Did::Answer(42)]);
+    assert_eq!(c.answered(), [Did::Dial(42, "sip:desk@192.0.2.30".into())]);
+    assert_eq!(
+        c.signal(&callee(Kind::CalleeProgress, b"ringing")),
+        [play("tone 425 1000 4000")]
+    );
+    assert_eq!(c.after(8_000), []);
+    assert_eq!(
+        c.signal(&callee(Kind::CalleeAnswered, b"")),
+        [play("quiet")]
+    );
+    assert_eq!(c.after(60_000), []);
+    assert_eq!(
+        c.signal(&callee(Kind::CalleeEnded, b"")),
+        [Did::Hangup(42, Cause::Normal)]
+    );
+    assert_eq!(c.script.errors(), 0);
+
+    // It rings and rings: given up after 30 s, and a busy tone.
+    let mut c = Calling::new(RINGING);
+    c.start(b"sip:4200@node");
+    c.answered();
+    c.signal(&callee(Kind::CalleeProgress, b"ringing"));
+    assert_eq!(
+        c.after(30_000),
+        [Did::GiveUp(42, Cause::NoAnswer), play("tone 425 500 500")]
+    );
+    assert_eq!(c.after(3_000), [Did::Hangup(42, Cause::Busy)]);
+    assert_eq!(c.script.errors(), 0);
+}

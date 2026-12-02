@@ -2946,3 +2946,134 @@ fn a_script_holds_a_new_call_while_it_decides_where_it_goes() {
     let stats = server.stop();
     assert_eq!((stats.calls_answered, stats.calls_ended), (1, 1));
 }
+
+/// A tone at the script's command, with sockets: the script answers a
+/// call, plays a tone toward the caller on a cadence, and is quiet again.
+/// The caller hears the tone and the pauses between, then nothing.
+#[test]
+fn a_script_plays_a_tone_toward_its_caller_and_is_quiet_again() {
+    use audio::g711::{alaw_to_linear, linear_to_alaw};
+    const SCRIPT: &str = r#"
+        function on_call(call)
+          local caller = call:answer()
+          caller:play({ hertz = {425}, cadence = {200, 200} })
+          call:sleep(1200)
+          caller:quiet()
+          call:sleep(600)
+          call:hangup()
+        end
+    "#;
+    let power_at = |pcm: &[i16], hertz: f64| {
+        let coefficient = 2.0 * (2.0 * std::f64::consts::PI * hertz / 8_000.0).cos();
+        let (mut one, mut two) = (0.0, 0.0);
+        for &sample in pcm {
+            let next = f64::from(sample) + coefficient * one - two;
+            two = one;
+            one = next;
+        }
+        (one * one + two * two - coefficient * one * two) / (pcm.len() as f64).powi(2)
+    };
+    let caller = Phone::new("127.0.0.1");
+    let route = Phone::new("127.0.0.1");
+    let server = Server::start_with_modules(
+        route.sip_address(),
+        32_900,
+        Admission::default(),
+        move || {
+            vec![
+                Box::new(tones::Play::new()),
+                Box::new(script::Script::load(SCRIPT, "test.lua").unwrap()),
+            ]
+        },
+    );
+    let me = caller.sip_address();
+    let from = format!("<sip:alice@{me}>;tag=alice1");
+    let request = |start: &str, cseq: &str, to: &str, branch: &str, body: &str| {
+        message(
+            start,
+            &[
+                (
+                    "Via",
+                    &format!("SIP/2.0/UDP {me};branch=z9hG4bK{branch};rport"),
+                ),
+                ("Max-Forwards", "70"),
+                ("From", &from),
+                ("To", to),
+                ("Call-ID", "tone-1@test"),
+                ("CSeq", cseq),
+                ("Contact", &format!("<sip:alice@{me}>")),
+            ],
+            body,
+        )
+    };
+    caller.send(
+        &request(
+            &format!("INVITE sip:4200@{} SIP/2.0", server.address),
+            "1 INVITE",
+            &format!("<sip:4200@{}>", server.address),
+            "tone1",
+            &g711_sdp(&caller, 8),
+        ),
+        server.address,
+    );
+    let (ok, _) = caller.expect("SIP/2.0 200");
+    let relay_for_caller = media_address(body(&ok));
+    caller.send(
+        &request(
+            &format!("ACK sip:telesto@{} SIP/2.0", server.address),
+            "1 ACK",
+            header(&ok, "To"),
+            "tone2",
+            "",
+        ),
+        server.address,
+    );
+    // A little of the caller's silence, so its address is known.
+    for sequence in 0..3u16 {
+        let mut packet = vec![0x80, 8];
+        packet.extend_from_slice(&sequence.to_be_bytes());
+        packet.extend_from_slice(&(160 * u32::from(sequence)).to_be_bytes());
+        packet.extend_from_slice(&1u32.to_be_bytes());
+        packet.extend(std::iter::repeat_n(linear_to_alaw(0), 160));
+        caller.rtp.send_to(&packet, relay_for_caller).unwrap();
+    }
+
+    // Each 20 ms the caller gets is the tone or quiet, until the script
+    // is quiet: then nothing comes.
+    caller
+        .rtp
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut heard = Vec::new();
+    let mut buffer = [0u8; 2048];
+    while let Ok((length, _)) = caller.rtp.recv_from(&mut buffer) {
+        if length != 172 {
+            continue;
+        }
+        assert_eq!(buffer[1] & 0x7f, 8);
+        let pcm: Vec<i16> = buffer[12..172].iter().map(|&b| alaw_to_linear(b)).collect();
+        let quiet = pcm.iter().all(|sample| sample.unsigned_abs() < 16);
+        let tone = power_at(&pcm, 425.0) > 300_000.0
+            && power_at(&pcm, 425.0) > 100.0 * power_at(&pcm, 1_000.0);
+        assert!(quiet != tone, "neither quiet nor the tone: {pcm:?}");
+        heard.push(tone);
+    }
+    // Runs of tone and of quiet, 200 ms each: ten packets, give or take
+    // one where the relay's time and the tone's meet.
+    let mut runs: Vec<(bool, usize)> = Vec::new();
+    for tone in heard {
+        match runs.last_mut() {
+            Some((was, count)) if *was == tone => *count += 1,
+            _ => runs.push((tone, 1)),
+        }
+    }
+    assert!(runs.len() >= 4, "{runs:?}");
+    assert!(runs[0].0, "it begins with the tone: {runs:?}");
+    for &(_, count) in &runs[1..runs.len() - 1] {
+        assert!((9..=11).contains(&count), "{runs:?}");
+    }
+    let (bye, bye_from) = caller.expect("BYE ");
+    caller.send(&response(&bye, "200 OK", None, None, ""), bye_from);
+    let stats = server.stop();
+    assert_eq!((stats.calls_answered, stats.calls_ended), (1, 1));
+}

@@ -16,6 +16,7 @@ telesto --route 192.0.2.50:5060 --advertise 192.0.2.10 --script calls.lua
 - [Waiting for what happens](#waiting-for-what-happens)
 - [Ringing and early media](#ringing-and-early-media)
 - [Tone sequences](#tone-sequences)
+- [Playing a tone](#playing-a-tone)
 - [Handlers for events](#handlers-for-events)
 - [Checking a script](#checking-a-script)
 - [Changing a script while telesto runs](#changing-a-script-while-telesto-runs)
@@ -229,7 +230,8 @@ telesto never plays a ringing tone of its own.
 
 When telesto answered the call itself and then bridges it, the caller is
 already connected and hears nothing while the callee rings, unless the
-callee sends early media.
+callee sends early media. A script that wants the caller to hear
+ringing [plays a tone](#playing-a-tone) itself.
 
 ## Tone sequences
 
@@ -255,6 +257,56 @@ end
 | `tones:send("9 9 2")` | Sends a sequence and returns when it is sent. The other side's audio is left out meanwhile |
 | `tones:send("9 9 2", { mix = true })` | Sends it mixed into the audio that passes |
 | `tool:word(text)`, `tool:wait(ms)` | A word to the tool's module, and its next word back or `nil` |
+
+## Playing a tone
+
+A script can play a tone toward a leg: a ringing tone while a callee
+rings, or a busy tone before it hangs up. telesto plays one only when a
+script says so.
+
+```lua
+function on_call(call)
+  local caller = call:answer()
+  call:start("sip:desk@192.0.2.30")
+  while true do
+    local what = call:wait(30000)
+    if what == "ringing" then
+      caller:play({ hertz = {425}, cadence = {1000, 4000} })
+    elseif what == "media" then
+      caller:quiet()                  -- the callee's own audio comes
+    elseif what == "answered" then
+      caller:quiet()
+      repeat what = call:wait() until what == "gone"
+      return call:hangup()
+    else                              -- gone, or 30 s without news
+      call:giveup("no_answer")
+      caller:play({ hertz = {425}, cadence = {500, 500} })
+      call:sleep(3000)
+      return call:hangup("busy")
+    end
+  end
+end
+```
+
+| Call | What it does |
+|---|---|
+| `leg:play({ hertz = {425}, cadence = {1000, 4000} })` | Plays a tone toward the leg until `leg:quiet()`, another tone, or the end of the call |
+| `leg:quiet()` | No more tone toward the leg |
+
+- **`hertz`** lists one to four frequencies, from 300 to 3400 Hz, played
+  together: `{425}`, or `{440, 480}`.
+- **`cadence`** lists on and off times in milliseconds, in turn, and
+  repeats: `{1000, 4000}`, or `{400, 200, 400, 2000}`. At most four
+  pairs, each time 10 to 10,000 ms. Without a cadence the tone never
+  pauses.
+- **Each frequency** peaks about 18 dB under full scale. The pauses
+  are silence, which is still sent.
+- **In a bridge** the tone is mixed into what passes.
+- **A tone that cannot be played**, such as a frequency out of range or
+  an odd number of times, is an error of the script at that line.
+- A leg is played to when telesto sends it audio: the caller of a call
+  it answered, and a leg in a bridge once its media flows. A leg whose
+  codec telesto cannot encode gets no tone.
 
 ## Handlers for events
 

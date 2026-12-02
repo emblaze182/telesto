@@ -63,10 +63,10 @@
 //!
 //! `--script` runs a script in Lua (the `script` crate): its handlers
 //! are called for what happens on calls, and it uses the modules that
-//! offer something by name, of which the tone sequences (`tones`) are
-//! started with it. Each signaling core runs the script for itself, so
-//! what a script keeps is kept per core. A script that cannot be loaded
-//! stops the start.
+//! offer something by name, of which the tone sequences (`tones`) and
+//! the tones it plays (`play`) are started with it. Each signaling core
+//! runs the script for itself, so what a script keeps is kept per core.
+//! A script that cannot be loaded stops the start.
 //!
 //! The script's file is read again every `--script-reload` seconds (10;
 //! 0 for never), and a changed one is taken while the node runs: new
@@ -322,6 +322,7 @@ Give the process CAP_NET_ADMIN, or raise net.core.rmem_max to {} or more",
         if let Some((_, _, latest)) = &script {
             // What a script may use, then the script itself.
             modules.push(Box::new(tones::Tones::new()));
+            modules.push(Box::new(tones::Play::new()));
             match script::Scripts::new(latest.clone()) {
                 Ok(scripts) => modules.push(Box::new(scripts)),
                 Err(error) => eprintln!("telesto: script: {error}"),

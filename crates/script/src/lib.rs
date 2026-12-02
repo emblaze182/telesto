@@ -36,6 +36,8 @@
 //! | `tool:word(text)`, `tool:wait(ms)` | A word to the tool's module, and its next word back or `nil` |
 //! | `tones:hear(ms)` | The next sequence heard, as `"4 7 1"`, or `nil` when the time is up |
 //! | `tones:send("9 9 2", { mix = true })` | Sends a sequence and returns when it is sent; alone on the line unless mixed |
+//! | `leg:play({ hertz = {425}, cadence = {1000, 4000} })` | Plays a tone toward the leg, by the module `play`, until `leg:quiet()` or another tone: one to four frequencies together from 300 to 3400 Hz, and pairs of on and off times, at most four, each 10 to 10,000 ms; with no cadence it never pauses. One that cannot be played is an error of the script |
+//! | `leg:quiet()` | No more tone toward the leg |
 //!
 //! Each call's script is a Lua coroutine on the signaling core, resumed
 //! by what it waits for; no thread waits and no core is held. A call
@@ -50,7 +52,8 @@
 //!
 //! **Ringing is told, never played.** A callee's ringing is `"ringing"`
 //! from `wait` and nothing is sent in its place; a callee's audio before
-//! its answer is carried to the caller and told as `"media"`.
+//! its answer is carried to the caller and told as `"media"`. A script
+//! that wants a tone heard plays one itself (`leg:play`).
 //!
 //! **Handlers.** The script defines the functions it wants, and the
 //! module asks the core only for what they need:
@@ -97,8 +100,8 @@
 //! last call ends. A word about no call goes to the newest.
 //!
 //! **Not here yet:** configuration by script, a list of targets tried
-//! at once, a tone at a script's command, the check of the language
-//! subset, and the engine of our own.
+//! at once, the check of the language subset, and the engine of our
+//! own.
 
 #![forbid(unsafe_code)]
 
@@ -170,8 +173,8 @@ type Log = Rc<RefCell<Box<dyn FnMut(&str)>>>;
 const CALLS: &str = r#"
 local yield = coroutine.yield
 local answer, hangup, word, alive, dial, giveup, route = answer, hangup, word, __alive, __dial, __giveup, __route
-local tostring = tostring
-local concat, setmetatable = table.concat, setmetatable
+local tostring, type, error, ipairs = tostring, type, error, ipairs
+local concat, setmetatable, format = table.concat, setmetatable, string.format
 
 local Call = {}; Call.__index = Call
 local Leg = {}; Leg.__index = Leg
@@ -275,6 +278,43 @@ function tones.send(tool, what, options)
   for _ in what:gmatch("%S+") do count = count + 1 end
   yield("sleep", count * tool.tone_ms + 40)
 end
+
+-- The word for the module "play" of a tone: one to four frequencies
+-- together, and pairs of on and off times. Or what is wrong with it.
+local function tone_word(tone)
+  local hertz = type(tone) == "table" and tone.hertz
+  if type(hertz) ~= "table" or #hertz < 1 or #hertz > 4 then
+    return nil, "hertz is a list of one to four frequencies"
+  end
+  for _, each in ipairs(hertz) do
+    if type(each) ~= "number" or each < 300 or each > 3400 then
+      return nil, "a frequency is from 300 to 3400 Hz"
+    end
+  end
+  local word = "tone " .. concat(hertz, ",")
+  local cadence = tone.cadence
+  if cadence ~= nil then
+    if type(cadence) ~= "table" or #cadence % 2 ~= 0 or #cadence > 8 then
+      return nil, "a cadence is pairs of on and off times, at most four"
+    end
+    for _, ms in ipairs(cadence) do
+      if type(ms) ~= "number" or ms % 1 ~= 0 or ms < 10 or ms > 10000 then
+        return nil, "a time of a cadence is whole milliseconds from 10 to 10000"
+      end
+      word = word .. format(" %d", ms)
+    end
+  end
+  return word
+end
+
+-- Plays a tone toward the leg until it is quiet, or another takes its
+-- place. A tone that cannot be played is an error where it is asked.
+function Leg:play(tone)
+  local word_of, wrong = tone_word(tone)
+  if not word_of then error("play: " .. wrong, 2) end
+  word("play", self.call.id, self.number, word_of)
+end
+function Leg:quiet() word("play", self.call.id, self.number, "quiet") end
 
 function Leg:tool(name, options)
   local tool = setmetatable({ leg = self, name = name }, Tool)

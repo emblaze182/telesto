@@ -5,8 +5,15 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "telesto module: sequences of tones heard in a call's audio, by a detector made for packet loss"
+description = "telesto modules: sequences of tones heard in a call's audio, by a detector made for packet loss, and tones played at a script's command"
 
 [dependencies]
 audio = { workspace = true }
 signal = { path = "../signal" }
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "play"
+harness = false
