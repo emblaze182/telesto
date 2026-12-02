@@ -54,12 +54,15 @@ mutual: both sides show a certificate. It needs all three of
 | `--timer-c SECONDS` | `181` | How long a callee may ring with no final answer. Then it is cancelled and the caller gets 480 |
 | `--info-unclaimed 501\|200` | `501` | The answer to an INFO outside a bridge that nothing takes. `200` for devices that treat an error as a fault |
 | `--script FILE` | off | A Lua script that decides what happens to calls. See [Scripting](scripting.md) |
+| `--script-reload SECONDS` | `10` | How often the script's file is read again. A changed script is taken for new calls. `0` for never |
 
 INFO and MESSAGE inside a bridge are passed to the other leg, and its
 answer goes back.
 
 A script that cannot be loaded stops the start. Each signalling core
-runs the script for itself.
+runs the script for itself. A changed script that cannot be loaded is
+not taken, and the one before goes on. See
+[Changing a script while telesto runs](scripting.md#changing-a-script-while-telesto-runs).
 
 ## Admission
 

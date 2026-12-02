@@ -921,6 +921,7 @@ dependencies = [
  "media-relay",
  "mio",
  "rcgen",
+ "ring",
  "rustls",
  "script",
  "session",

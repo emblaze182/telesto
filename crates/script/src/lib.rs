@@ -89,11 +89,22 @@
 //! logged and counted, and the next event is handled as if nothing had
 //! happened. A script runs on a signaling core and never per packet.
 //!
+//! **A script replaced while the node runs** (`Latest`, `Scripts`): a
+//! new version is tried in a state of its own first, and one that does
+//! not load changes nothing. New calls take the new version; a call in
+//! progress keeps the one it started in, with what its script waits for
+//! and what its handlers kept, and an older version is let go when its
+//! last call ends. A word about no call goes to the newest.
+//!
 //! **Not here yet:** configuration by script, a list of targets tried
-//! at once, a tone at a script's command, reload, the check of the
-//! language subset, and the engine of our own.
+//! at once, a tone at a script's command, the check of the language
+//! subset, and the engine of our own.
 
 #![forbid(unsafe_code)]
+
+mod reload;
+
+pub use reload::{Latest, Scripts, Version};
 
 use mlua::{
     Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Thread, ThreadStatus, Value,

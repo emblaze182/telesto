@@ -142,7 +142,7 @@ At 6,000 legs a core the cores were full and packets were late, so that is past 
 - **SIP:** UDP, TCP and TLS 1.3 with mutual authentication, IPv4 and IPv6. Early media, reliable provisional responses, late offers, forking, session timers, re-INVITE and hold.
 - **Media:** RTP and SRTP through the server, RTCP on the RTP port, and latching to the real source behind NAT.
 - **Codecs:** any codec is relayed when both sides share it. G.711, G.722 and Opus are transcoded into each other when they share none.
-- **Scripts:** a Lua script can decide where a call goes, answer it, hold it while it decides, bridge it and hear how the callee gets on.
+- **Scripts:** a Lua script can decide where a call goes, answer it, hold it while it decides, bridge it and hear how the callee gets on. A changed script is taken while the server runs: new calls get it, calls in progress keep theirs.
 - **Scale on one machine:** several signalling cores and several media cores on one set of ports. A busy core answers new calls with 503 and Retry-After.
 - **Operations:** a call record for every call as JSON lines, and draining on SIGTERM.
 

@@ -291,6 +291,31 @@ end
 
 Remember that `answered` here counts per signalling core.
 
+## Changing a script while telesto runs
+
+telesto reads the script's file again every `--script-reload` seconds
+(10 by default). When it has changed:
+
+1. **The new version is tried first,** in a Lua state of its own: its
+   top level must run to its end within the limits. A version that
+   fails is not taken. The error is logged and the version before goes
+   on.
+2. **New calls get the new version.** Each signalling core loads it
+   beside the version it has.
+3. **A call in progress keeps its version** until it ends: its script
+   goes on where it waits, and its handlers are those of the version
+   it started in. A word about no call goes to the newest version.
+4. **An older version is let go** when its last call ends.
+
+Each version is known by the SHA-256 of its file, the same as
+`sha256sum` gives, and the log names it at the start and at each
+change. Values a script keeps in Lua variables start afresh in a new
+version.
+
+Write a new version to another file and rename it over the old one. A
+file written in place may be read half written, and half a script may
+still load. A Kubernetes ConfigMap is changed this way already.
+
 ## Limits and safety
 
 A script cannot hurt the server.
@@ -299,7 +324,8 @@ A script cannot hurt the server.
   are no files, no system calls and no loading of code.
 - **Steps are limited.** A handler that runs too long without waiting is
   stopped with an error.
-- **Memory is limited** to 16 MB for a core's script.
+- **Memory is limited** to 16 MB for each version of the script a
+  core has loaded.
 - **It never runs per packet.** A script handles signalling events;
   media goes past it.
 
@@ -314,5 +340,5 @@ The language is Lua 5.4.
 - **A call telesto answered is hung up** when its script ends or fails.
 - **A new call whose script fails before deciding** goes by `--route`.
 
-Not built yet: reloading a changed script without a restart, settings
-in the script, and a list of targets tried at once.
+Not built yet: settings in the script, and a list of targets tried at
+once.

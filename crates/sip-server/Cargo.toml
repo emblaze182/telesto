@@ -15,6 +15,8 @@ libc = "0.2"
 # One readiness poll for the UDP socket and the TCP and TLS connections.
 mio = { version = "1", default-features = false, features = ["os-poll", "net", "os-ext"] }
 media-relay = { path = "../media-relay" }
+# SHA-256 names a script's version; the same crate TLS runs on.
+ring = { version = "0.17", default-features = false }
 # TLS 1.3 on streams, on ring as for QUIC.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 session = { path = "../session" }

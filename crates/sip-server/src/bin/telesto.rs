@@ -10,7 +10,7 @@
 //!            [--max-setup N] [--retry-after 1] [--busy-hold auto|MS]
 //!            [--info-unclaimed 501|200]
 //!            [--cdr DIR] [--node NAME] [--cdr-rotate 300] [--cdr-max-mb 64]
-//!            [--script FILE]
+//!            [--script FILE] [--script-reload 10]
 //!            [--tcp [::]:5060] [--tls [::]:5061]
 //!            [--tls-cert FILE --tls-key FILE --tls-ca FILE]
 //!            [--route-name NAME] [--max-connections 1024] [--tls-resume 3600]
@@ -67,6 +67,15 @@
 //! what a script keeps is kept per core. A script that cannot be loaded
 //! stops the start.
 //!
+//! The script's file is read again every `--script-reload` seconds (10;
+//! 0 for never), and a changed one is taken while the node runs: new
+//! calls get the new version, a call in progress keeps the one it
+//! started with. A version that cannot be loaded, or a file that cannot
+//! be read, is reported and the one before goes on. Each version is named
+//! by its SHA-256, as `sha256sum` gives it, at the start and whenever it
+//! changes. Write a new version whole and rename it over the file, as a
+//! ConfigMap is changed, so that half a file is never read.
+//!
 //! `--cdr` writes a call record for every call that ended, one line of JSON
 //! each, into files in DIR (the `cdr` crate). `--node` names this
 //! node in every record and file (default `telesto`). Files follow the
@@ -115,6 +124,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     let mut signals = Signals::default();
     let mut cdr_dir: Option<std::path::PathBuf> = None;
     let mut script_file: Option<std::path::PathBuf> = None;
+    let mut script_reload = Duration::from_secs(10);
     let mut cdr_config = cdr::Config::default();
     let mut streams = StreamConfig::default();
     let (mut tls_cert, mut tls_key, mut tls_ca, mut route_name) = (None, None, None, None);
@@ -185,6 +195,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             "--report" => report_every = Duration::from_secs(value.parse()?),
             "--cdr" => cdr_dir = Some(value.into()),
             "--script" => script_file = Some(value.into()),
+            "--script-reload" => script_reload = Duration::from_secs(value.parse()?),
             "--node" => cdr_config.node = value,
             "--cdr-rotate" => {
                 let seconds: u64 = value.parse()?;
@@ -284,26 +295,31 @@ Give the process CAP_NET_ADMIN, or raise net.core.rmem_max to {} or more",
     // be loaded stops the start and not a core later.
     let script = script_file
         .map(
-            |file| -> Result<(String, String), Box<dyn std::error::Error>> {
+            |file| -> Result<
+                (std::path::PathBuf, String, script::Latest),
+                Box<dyn std::error::Error>,
+            > {
                 let name = file.display().to_string();
-                let source =
+                let text =
                     std::fs::read_to_string(&file).map_err(|error| format!("{name}: {error}"))?;
-                script::Script::load(&source, &name)?;
-                eprintln!("telesto: script {name}");
-                Ok((source, name))
+                let id = version_of(&text);
+                let latest = script::Latest::new(script::Version::new(&name, &text, &id))?;
+                eprintln!("telesto: script {name}, version {id}");
+                Ok((file, text, latest))
             },
         )
-        .transpose()?;
+        .transpose()?
+        .map(|(file, text, latest)| (file, text, Arc::new(latest)));
     let modules = |core: usize| -> Vec<Box<dyn signal::Module>> {
         let mut modules: Vec<Box<dyn signal::Module>> = records
             .iter()
             .map(|records| Box::new(records.module(core)) as Box<dyn signal::Module>)
             .collect();
-        if let Some((source, name)) = &script {
+        if let Some((_, _, latest)) = &script {
             // What a script may use, then the script itself.
             modules.push(Box::new(tones::Tones::new()));
-            match script::Script::load(source, name) {
-                Ok(script) => modules.push(Box::new(script)),
+            match script::Scripts::new(latest.clone()) {
+                Ok(scripts) => modules.push(Box::new(scripts)),
                 Err(error) => eprintln!("telesto: script: {error}"),
             }
         }
@@ -322,10 +338,23 @@ Give the process CAP_NET_ADMIN, or raise net.core.rmem_max to {} or more",
                     report_every,
                 )
             });
+        let watcher = match &script {
+            Some((file, text, latest)) if !script_reload.is_zero() => Some(
+                std::thread::Builder::new()
+                    .name("script".into())
+                    .spawn_scoped(scope, || {
+                        watch_script(&stop, file, text, latest, script_reload)
+                    }),
+            ),
+            _ => None,
+        };
         let stats = run_cores(config, sockets, streams, &relay, &events, &stop, &modules);
-        // Whatever ended the cores ends the reporter too.
+        // Whatever ended the cores ends the reporter and the watcher too.
         stop.now();
-        reporter.map(|_| ()).and(stats)
+        reporter
+            .map(|_| ())
+            .and(watcher.transpose().map(|_| ()))
+            .and(stats)
     })?;
     eprintln!("telesto: {stats:?}");
     if let Some(records) = records {
@@ -401,6 +430,69 @@ between cores, {} messages for streams, {} call records, {} relay events; {} soc
             );
         }
     }
+}
+
+/// Reads the script's file again every `every` until the node stops, and
+/// offers each new text as a version for new calls. What it read last,
+/// or why it could not, is said once; a version that does not load, or
+/// a file that cannot be read, leaves the one taken before.
+fn watch_script(
+    stop: &Stop,
+    file: &std::path::Path,
+    first: &str,
+    latest: &script::Latest,
+    every: Duration,
+) {
+    let name = file.display().to_string();
+    let mut last: Result<String, String> = Ok(first.to_string());
+    let mut next = std::time::Instant::now() + every;
+    while !stop.stopped() {
+        std::thread::sleep(every.min(Duration::from_millis(250)));
+        if std::time::Instant::now() < next {
+            continue;
+        }
+        next = std::time::Instant::now() + every;
+        let read = std::fs::read_to_string(file).map_err(|error| error.to_string());
+        if read == last {
+            continue;
+        }
+        last = read;
+        let taken = latest.id();
+        match &last {
+            Err(error) => {
+                eprintln!("telesto: script {name} cannot be read, version {taken} goes on: {error}")
+            }
+            Ok(text) => {
+                let id = version_of(text);
+                // As it was before a version not taken, or a file that
+                // could not be read.
+                if id == taken {
+                    eprintln!("telesto: script {name}: version {id} goes on");
+                    continue;
+                }
+                match latest.offer(script::Version::new(&name, text, &id)) {
+                    Ok(()) => eprintln!(
+                        "telesto: script {name}: new calls get version {id}; \
+calls in progress keep theirs"
+                    ),
+                    Err(error) => eprintln!(
+                        "telesto: script {name}: version {id} not taken, version {taken} \
+goes on: {error}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// A script's version: the SHA-256 of its text in hexadecimal, as
+/// `sha256sum` gives it for the file.
+fn version_of(text: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Blocks SIGTERM and SIGINT on this thread, and so on every thread it

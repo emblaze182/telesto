@@ -382,3 +382,124 @@ fn a_script_is_loaded_at_the_start_and_a_bad_one_stops_it() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("none.lua"));
 }
+
+/// A script's version as telesto names it: the SHA-256 of the file, as
+/// `sha256sum` gives it.
+fn version_of(text: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A script changed on disk is read again: new calls take the new
+/// version, a call in progress keeps the one it started with, and a
+/// version that does not load is not taken.
+#[test]
+fn a_changed_script_is_taken_for_new_calls_and_calls_in_progress_keep_theirs() {
+    use std::io::BufRead;
+    let dir = records_dir("reload");
+    let file = dir.join("calls.lua");
+    // Each version written whole and renamed over the file.
+    let write = |text: &str| {
+        let next = dir.join("calls.lua.next");
+        std::fs::write(&next, text).unwrap();
+        std::fs::rename(&next, &file).unwrap();
+    };
+    let first = "function on_call(call)\n  call:sleep(5000)\n  call:hangup('busy')\nend\n";
+    write(first);
+    let callee = Phone::new();
+    let mut node = Node::start_with(
+        callee.me,
+        &dir,
+        37_500,
+        &["--script", file.to_str().unwrap(), "--script-reload", "1"],
+        Stdio::piped(),
+    );
+    let stderr = node.child.stderr.take().unwrap();
+    let (lines, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = lines.send(line);
+        }
+    });
+    let said = |what: &str| loop {
+        match seen.recv_timeout(Duration::from_secs(5)) {
+            Ok(line) if line.contains(what) => break line,
+            Ok(_) => {}
+            Err(_) => panic!("telesto did not say {what} in 5 s"),
+        }
+    };
+    let line = said(&version_of(first));
+    assert!(line.starts_with("telesto: script "), "{line}");
+    // The ACK to a refusal is in the INVITE's transaction, with its
+    // branch; the node waits for it before it stops.
+    let refused = |phone: &Phone, call: &str, status: &str| {
+        let answer = phone
+            .expect(status)
+            .unwrap_or_else(|| panic!("no {status} for {call}"));
+        let ack = request("ACK", phone, call, 1, header(&answer, "To"), "")
+            .replace("branch=z9hG4bKACK", "branch=z9hG4bKINVITE");
+        phone.send(&ack, node.sip);
+    };
+
+    // A call that starts with the first version, and waits in it.
+    let waits = Phone::new();
+    waits.send(
+        &request(
+            "INVITE",
+            &waits,
+            "waits@test",
+            1,
+            "<sip:4100@127.0.0.1>",
+            &sdp(40_000),
+        ),
+        node.sip,
+    );
+    assert!(waits.expect("SIP/2.0 100").is_some());
+
+    let second = "function on_call(call) call:hangup('rejected') end\n";
+    write(second);
+    let line = said(&version_of(second));
+    assert!(line.contains("new calls"), "{line}");
+    let next = Phone::new();
+    next.send(
+        &request(
+            "INVITE",
+            &next,
+            "next@test",
+            1,
+            "<sip:4100@127.0.0.1>",
+            &sdp(40_010),
+        ),
+        node.sip,
+    );
+    refused(&next, "next@test", "SIP/2.0 403");
+    // The waiting call goes on in the first version.
+    refused(&waits, "waits@test", "SIP/2.0 486");
+
+    write("function on_call(call\n");
+    let line = said("not taken");
+    assert!(line.contains(&version_of(second)), "{line}");
+    let last = Phone::new();
+    last.send(
+        &request(
+            "INVITE",
+            &last,
+            "last@test",
+            1,
+            "<sip:4100@127.0.0.1>",
+            &sdp(40_020),
+        ),
+        node.sip,
+    );
+    refused(&last, "last@test", "SIP/2.0 403");
+
+    node.signal("TERM");
+    assert!(node.exited_within(Duration::from_secs(5)).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}

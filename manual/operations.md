@@ -102,8 +102,14 @@ from the Internet, or a peer with a fault.
 
 ## Scripts
 
-- **At start,** a line names the script that was loaded. A script that
-  cannot be loaded stops the start, with the error.
+- **At start,** a line names the script that was loaded and its
+  version: the SHA-256 of the file, the same as `sha256sum` gives. A
+  script that cannot be loaded stops the start, with the error.
+- **When the file changes,** a line says that new calls get the new
+  version, by its SHA-256. A version that cannot be loaded gets a line
+  that says it was not taken, which version goes on, and the error. A
+  file that cannot be read is reported the same way. Each is said once.
+  So the log shows which version of the script each node runs.
 - **While running,** an error in a script is written to stderr. The call it happened on is treated as the
   [scripting page](scripting.md#when-a-script-goes-wrong) describes,
   and the next event is handled normally.
@@ -135,4 +141,5 @@ from the Internet, or a peer with a fault.
 | A caller hears nothing while the callee rings | That is the rule: a 180 is signalling only, and the caller's phone must ring by itself. Audio before the answer needs a 183 with SDP from the callee |
 | A call waits for 30 seconds and then goes to the route | Its script waited without deciding. Say `call:dial()`, `call:answer()` or `call:hangup()` first |
 | A script's counter is too low | Each signalling core runs its own copy of the script. Keep such values in the call, or run one signalling core |
+| A changed script is not taken | Look for the "not taken" line and its error. The file is read every `--script-reload` seconds; a file written in place may be read half written. Write the new version to another file and rename it over the old one |
 | A TLS peer is refused | It shows no certificate, or one that does not lead to `--tls-ca`, or the route's certificate does not name `--route-name` |
