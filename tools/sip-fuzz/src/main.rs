@@ -565,6 +565,7 @@ fn config() -> Config {
         core: 0,
         signals: Default::default(),
         admission: Default::default(),
+        calling: Default::default(),
     }
 }
 

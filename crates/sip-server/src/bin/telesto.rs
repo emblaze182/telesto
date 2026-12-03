@@ -7,7 +7,8 @@
 //!            [--advertise 2001:db8::10] [--listen [::]:5060] \
 //!            [--media 192.0.2.10] [--media 2001:db8::10] \
 //!            [--ports 20000-29999] [--media-cores 1] [--sip-cores 1]
-//!            [--timer-c 181]
+//!            [--timer-c 181] [--most-targets 8] [--ring-within MS]
+//!            [--response-within MS] [--connect-within 10000]
 //!            [--max-setup N] [--retry-after 1] [--busy-hold auto|MS]
 //!            [--info-unclaimed 501|200]
 //!            [--cdr DIR] [--node NAME] [--cdr-rotate 300] [--cdr-max-mb 64]
@@ -45,6 +46,15 @@
 //! default listen address is dual stack, so IPv4 and IPv6 share one socket.
 //! `--timer-c` is how many seconds a callee may ring with no final response
 //! before it is cancelled and the caller gets 480 (Timer C, default 181).
+//!
+//! What a call to a target may take, where a script or module says
+//! nothing for it, in milliseconds from when it is dialed: `--ring-within`
+//! for its answer, `--response-within` for its first response, a 100
+//! included; without them Timer C and Timer B bound them.
+//! `--connect-within` is the time a TCP or TLS connection has to open,
+//! ours and those taken alike (default 10000); a target's own can only be
+//! shorter. `--most-targets` is how many targets one call may have at
+//! once (default 8).
 //!
 //! A busy core answers new calls, and OPTIONS, with 503 and Retry-After, so
 //! the proxy in front sends them elsewhere. It is busy while the
@@ -104,11 +114,20 @@
 //! ending the calls; the call records written so far are still finished.
 
 use sip_server::{
-    bind_udp, run_cores, Admission, Config, Hold, Protocol, Signals, Stop, StreamConfig, Tls,
+    bind_udp, run_cores, Admission, Calling, Config, Hold, Protocol, Signals, Stop, StreamConfig,
+    Tls,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// A time in whole milliseconds, above 0, as an option gives it.
+fn millis(flag: &str, value: &str) -> Result<Duration, String> {
+    match value.parse::<u64>() {
+        Ok(ms) if ms > 0 => Ok(Duration::from_millis(ms)),
+        _ => Err(format!("{flag} wants a time in milliseconds above 0")),
+    }
+}
 
 fn main() {
     if let Err(error) = start() {
@@ -126,6 +145,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     let mut cores = 1usize;
     let mut sip_cores = 1usize;
     let mut timer_c = sip_server::TIMER_C;
+    let mut calling = Calling::default();
     let mut admission = Admission::default();
     let mut signals = Signals::default();
     let mut cdr_dir: Option<std::path::PathBuf> = None;
@@ -177,6 +197,15 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 timer_c = std::time::Duration::from_secs(seconds);
             }
+            "--most-targets" => {
+                calling.most_targets = value.parse()?;
+                if calling.most_targets == 0 {
+                    return Err("--most-targets wants a number of targets above 0".into());
+                }
+            }
+            "--ring-within" => calling.options.ring = Some(millis(&flag, &value)?),
+            "--response-within" => calling.options.response = Some(millis(&flag, &value)?),
+            "--connect-within" => streams.open_within = millis(&flag, &value)?,
             "--max-setup" => {
                 let calls: usize = value.parse()?;
                 if calls == 0 {
@@ -264,6 +293,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         core: 0,
         signals,
         admission,
+        calling,
     };
     // Before any thread starts, so that every thread leaves these signals
     // to the one that waits for them.
@@ -324,7 +354,10 @@ Give the process CAP_NET_ADMIN, or raise net.core.rmem_max to {} or more",
             modules.push(Box::new(tones::Tones::new()));
             modules.push(Box::new(tones::Play::new()));
             match script::Scripts::new(latest.clone()) {
-                Ok(scripts) => modules.push(Box::new(scripts)),
+                Ok(mut scripts) => {
+                    scripts.set_most_targets(calling.most_targets);
+                    modules.push(Box::new(scripts));
+                }
                 Err(error) => eprintln!("telesto: script: {error}"),
             }
         }

@@ -637,6 +637,15 @@ impl Streams {
         self.add(socket, protocol, peer, tls, true)
     }
 
+    /// Whether a connection to `flow`'s address over its protocol is
+    /// open (see the module's notes), as one a message to it would take.
+    pub(crate) fn ready(&self, flow: Flow) -> bool {
+        self.by_peer
+            .get(&(flow.protocol, flow.peer))
+            .and_then(|id| self.connections.get(id))
+            .is_some_and(|connection| connection.ready)
+    }
+
     /// Queues `bytes` for `flow`, on its connection or another to the same
     /// address, or a new one (see the module's notes).
     pub(crate) fn send(&mut self, bytes: &[u8], flow: Flow) {

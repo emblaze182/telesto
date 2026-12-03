@@ -3,10 +3,12 @@
 
 use media_relay::Relay;
 use sip_server::{run_with, Admission, Config, Hold, Stats, Stop, StreamConfig};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A scripted SIP phone: one socket for SIP, one for RTP.
 struct Phone {
@@ -207,6 +209,7 @@ impl Server {
             core: 0,
             signals: Default::default(),
             admission,
+            calling: Default::default(),
         };
         let stop = Arc::new(Stop::new());
         let flag = stop.clone();
@@ -3324,4 +3327,119 @@ fn when_every_target_fails_the_script_hears_why_and_goes_on() {
     calling.talk_and_hang_up(&ok, &third);
     let stats = server.stop();
     assert_eq!((stats.calls_answered, stats.calls_ended), (1, 1));
+}
+
+/// One SIP message from a TCP stream: its head, and as much body as its
+/// Content-Length says.
+fn read_message(stream: &mut TcpStream) -> String {
+    let mut bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    while !bytes.ends_with(b"\r\n\r\n") {
+        stream
+            .read_exact(&mut byte)
+            .expect("a message on the stream");
+        bytes.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&bytes).into_owned();
+    let length: usize = header(&head, "Content-Length").parse().unwrap();
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).unwrap();
+    head + &String::from_utf8_lossy(&body)
+}
+
+/// A script's target with `;transport=tcp` is called over TCP: the node
+/// opens the connection, its INVITE says TCP, and the answer comes back
+/// on the connection.
+#[test]
+fn a_target_over_tcp_is_called_over_tcp() {
+    let caller = Phone::new("127.0.0.1");
+    let route = Phone::new("127.0.0.1");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let desk = listener.local_addr().unwrap();
+    let script = r#"
+        function on_call(call)
+          local leg, why = call:dial("sip:desk@DESK;transport=tcp", 5000)
+          if not leg then call:hangup(why) end
+        end
+    "#
+    .replace("DESK", &desk.to_string());
+    let server = Server::start_with_modules(
+        route.sip_address(),
+        38_500,
+        Admission::default(),
+        move || vec![Box::new(script::Script::load(&script, "test.lua").unwrap())],
+    );
+    let calling = Calling::start(&caller, server.address, "tcp-1@test", "4100");
+    // Within 5 s, not for ever where nothing connects.
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => panic!("nothing connected to the target: {error}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let invite = read_message(&mut stream);
+    assert!(
+        invite.starts_with(&format!("INVITE sip:desk@{desk};transport=tcp SIP/2.0")),
+        "{invite}"
+    );
+    assert!(
+        header(&invite, "Via").starts_with("SIP/2.0/TCP "),
+        "{invite}"
+    );
+    assert!(
+        header(&invite, "Contact").contains(";transport=tcp"),
+        "{invite}"
+    );
+    let busy = response(&invite, "486 Busy Here", Some("desk1"), None, "");
+    stream.write_all(busy.as_bytes()).unwrap();
+    let ack = read_message(&mut stream);
+    assert!(ack.starts_with("ACK "), "{ack}");
+    let answer = calling.final_response();
+    assert!(answer.starts_with("SIP/2.0 486"), "{answer}");
+    server.stop();
+}
+
+/// A target's response and ring times on the wire: one that says nothing
+/// is given up as unreachable, one that rings too long is cancelled and
+/// given up as not answering, each in its own time, long before Timer B
+/// or Timer C.
+#[test]
+fn a_targets_response_and_ring_times_hold_on_the_wire() {
+    let caller = Phone::new("127.0.0.1");
+    let silent = Phone::new("127.0.0.1");
+    let desk = Phone::new("127.0.0.1");
+    let route = Phone::new("127.0.0.1");
+    let script = r#"
+        function on_call(call)
+          local leg, why = call:dial("sip:silent@SILENT", { response = 300 })
+          if leg or why ~= "unreachable" then return call:hangup("rejected") end
+          leg, why = call:dial({ { "sip:desk@DESK", ring = 400 } })
+          if not leg then call:hangup(why) end
+        end
+    "#
+    .replace("SILENT", &silent.sip_address().to_string())
+    .replace("DESK", &desk.sip_address().to_string());
+    let server = Server::start_with_modules(
+        route.sip_address(),
+        38_600,
+        Admission::default(),
+        move || vec![Box::new(script::Script::load(&script, "test.lua").unwrap())],
+    );
+    let started = Instant::now();
+    let calling = Calling::start(&caller, server.address, "times-1@test", "4100");
+    silent.expect("INVITE sip:silent@");
+    let (invite, from) = rings(&desk, "desk", "desk1");
+    is_cancelled(&desk, &invite, from, "desk1");
+    let answer = calling.final_response();
+    assert!(answer.starts_with("SIP/2.0 480"), "{answer}");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    server.stop();
 }

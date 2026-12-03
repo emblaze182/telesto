@@ -23,7 +23,8 @@
 //! | `call.id`, `call.from`, `call.to` | The call's number and its parties, each with `uri`, `user` and `host` |
 //! | `call.caller` | The caller's leg |
 //! | `call:dial(target, ms)` | For a new call: sends it on, as dialed with `call.to` or nothing, or to `"sip:user@address"`, or to a list of them called at once; waits for the answer and gives the leg of the callee that answered first. When none comes, `nil` and why, and the script goes on with the call; with a time, `nil, "timeout"` when it is up, and the callees are given up |
-//! | `call:start(target)` | Starts the call to a target, or a list, and comes back at once; what becomes of the callees comes from `call:wait` |
+//! | `call:dial(target, options)` | The same with options for calling in place of the time, for every target: `{ ring = ms, response = ms, connect = ms }`. A target in a table with its URI first has its own, which come first: `{ "sip:...;transport=tls", ring = ms }`. Each gives one callee up when its time is up. A list longer than the node takes, or an option that cannot be, is an error of the script |
+//! | `call:start(target, options)` | Starts the call to a target, or a list, and comes back at once; what becomes of the callees comes from `call:wait` |
 //! | `call:giveup(cause)` | Gives the callees up, those called or the one joined |
 //! | `call:answer()` | The node answers the call itself; gives the caller's leg, or `nil` |
 //! | `call:hangup(cause)` | Ends the call; the cause is optional: `"normal"`, `"busy"`, `"no_answer"`, `"unreachable"`, `"rejected"`, `"not_acceptable"` |
@@ -31,7 +32,7 @@
 //! | `call:wait(ms)` | Whatever comes next: `"key", key, leg`; or `"heard", sequence, leg` from a tones tool; or `"word", text, leg, module`; or of a callee `"ringing", nil, leg`, `"media", nil, leg`, `"answered", nil, leg` and `"gone", cause, leg`; or `"timeout"`. With no time it waits as long as it takes |
 //! | `call:alive()` | Whether the call is still there |
 //! | `call:set(name, value)`, `call:get(name)` | A variable of the call, which goes into its record (`vars`) |
-//! | `call:bridge(target, ms)` | Passes a call the node answered on to `"sip:user@address"`, or a list of them called at once, and returns when that is over: `true` and why the callee left, or `false` and why it did not come, `"timeout"` when the time for its answer is up |
+//! | `call:bridge(target, ms)` | Passes a call the node answered on to `"sip:user@address"`, or a list of them called at once, with a time or options as for `dial`, and returns when that is over: `true` and why the callee left, or `false` and why it did not come, `"timeout"` when the time for its answer is up |
 //! | `leg:tool(name, options)` | What the module of that name offers, on this leg |
 //! | `tool:word(text)`, `tool:wait(ms)` | A word to the tool's module, and its next word back or `nil` |
 //! | `tones:hear(ms)` | The next sequence heard, as `"4 7 1"`, or `nil` when the time is up |
@@ -116,10 +117,10 @@ mod reload;
 pub use reload::{Latest, Scripts, Version};
 
 use mlua::{
-    Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Thread, ThreadStatus, Value,
-    VmState,
+    Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Thread, ThreadStatus,
+    Value, VmState,
 };
-use signal::{Actions, Cause, Kind, Module, Signal, Verdict};
+use signal::{Actions, Cause, Kind, Module, Options, Signal, Target, Verdict};
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -155,7 +156,7 @@ enum Wanted {
     },
     Answer(u64),
     Hangup(u64, Cause),
-    Dial(u64, Vec<String>),
+    Dial(u64, Vec<Target>),
     GiveUp(u64, Cause),
     Hold(u64),
     Route(u64),
@@ -180,8 +181,9 @@ const CALLS: &str = r#"
 local yield = coroutine.yield
 local answer, hangup, word, alive, dial, giveup, route = answer, hangup, word, __alive, __dial, __giveup, __route
 local tgml = __tgml
-local tostring, type, error, ipairs = tostring, type, error, ipairs
-local concat, unpack, setmetatable, format = table.concat, table.unpack, setmetatable, string.format
+local tostring, type, error, ipairs, pairs = tostring, type, error, ipairs, pairs
+local math_type = math.type
+local concat, setmetatable, format = table.concat, setmetatable, string.format
 
 local Call = {}; Call.__index = Call
 local Leg = {}; Leg.__index = Leg
@@ -213,33 +215,104 @@ function Call:answer()
   end
   return self.caller
 end
--- The targets of `start` and `bridge`: one, a party such as `call.to`,
--- or a list of them, called at once.
-local function targets(target)
-  if type(target) == "table" and target.uri == nil then
-    local uris = {}
-    for place, each in ipairs(target) do
-      uris[place] = type(each) == "table" and each.uri or each
+-- Options for calling, each a time in milliseconds.
+local OPTIONS = { ring = true, response = true, connect = true }
+
+-- The options named in `given` into `into`. An error at the script's
+-- line, `level` up from here, where one is wrong.
+local function option_values(given, into, level)
+  for name, value in pairs(given) do
+    if type(name) ~= "number" then
+      if not OPTIONS[name] then
+        error("dial: no option '" .. tostring(name) .. "': ring, response or connect", level)
+      end
+      if math_type(value) ~= "integer" or value < 1 or value > 4294967295 then
+        error("dial: " .. name .. " is a time in whole milliseconds, 1 or more", level)
+      end
+      into[name] = value
     end
-    return unpack(uris)
   end
-  return type(target) == "table" and target.uri or target
 end
+
+local function has_names(t)
+  for name in pairs(t) do
+    if type(name) ~= "number" then return true end
+  end
+  return false
+end
+
+-- One target for the node: its URI, or none for the node's route, with
+-- its options over the call's.
+local function entry_of(call, each, base, level)
+  local entry = { ring = base.ring, response = base.response, connect = base.connect }
+  if each == nil or each == call.to then return entry end
+  if type(each) == "string" then
+    entry.uri = each
+    return entry
+  end
+  if type(each) == "table" then
+    if each.uri ~= nil then
+      entry.uri = each.uri
+      return entry
+    end
+    if type(each[1]) == "string" then
+      if each[2] ~= nil then
+        error("dial: a target with options has one URI, as { \"sip:...\", ring = 20000 }", level)
+      end
+      entry.uri = each[1]
+      option_values(each, entry, level + 1)
+      return entry
+    end
+  end
+  error("dial: a target is \"sip:user@address\", a party such as call.to, or { \"sip:...\", options }", level)
+end
+
+-- Sends a call to a target, or to a list of them at once, with options
+-- for all of them. An error at the script's line, `level` up from here,
+-- where something is wrong.
+local function send(call, target, options, level)
+  local base = {}
+  if options ~= nil then
+    if type(options) ~= "table" then
+      error("dial: options are a table, as { ring = 30000 }", level)
+    end
+    option_values(options, base, level + 1)
+  end
+  local list = {}
+  if type(target) == "table" and target.uri == nil and not has_names(target) then
+    for place, each in ipairs(target) do
+      list[place] = entry_of(call, each, base, level + 1)
+    end
+  else
+    list[1] = entry_of(call, target, base, level + 1)
+  end
+  local only = list[1]
+  if #list == 1 and only.uri == nil and only.ring == nil and only.response == nil
+      and only.connect == nil then
+    -- As dialed, by the node's route: said for a call that is held.
+    return route(call.id)
+  end
+  local wrong = dial(call.id, list)
+  if wrong then error("dial: " .. wrong, level) end
+end
+
+-- A time for the whole, or options for each target.
+local function time_or_options(time)
+  if type(time) == "table" then return nil, time end
+  return time, nil
+end
+
 -- Starts the call to a target, or to a list at once, and comes back at
 -- once: what becomes of the callees comes from `wait`, as "ringing",
 -- "media", "answered" and "gone" (once, when none is left).
-function Call:start(target)
-  if target ~= nil and target ~= self.to then
-    dial(self.id, targets(target))
-  else
-    -- As dialed, by the node's route: said for a call that is held.
-    route(self.id)
-  end
+function Call:start(target, options)
+  send(self, target, options, 3)
 end
 -- Gives the callee up, the one called or the one joined.
 function Call:giveup(cause) giveup(self.id, cause) end
-function Call:dial(target, ms)
-  self:start(target)
+function Call:dial(target, time)
+  local ms, options = time_or_options(time)
+  send(self, target, options, 3)
   local number, why = yield("dial", ms)
   if number == "timeout" then
     giveup(self.id, "no_answer")
@@ -267,8 +340,9 @@ function Call:set(name, value)
   word("records", self.id, nil, "set " .. name .. " " .. value)
 end
 function Call:get(name) return self.vars[name] end
-function Call:bridge(target, ms)
-  dial(self.id, targets(target))
+function Call:bridge(target, time)
+  local ms, options = time_or_options(time)
+  send(self, target, options, 3)
   local came, cause = yield("bridge", ms)
   if came == "timeout" then
     -- Given up; its end is waited for, so nothing of it is left over.
@@ -414,7 +488,13 @@ pub struct Script {
     /// ones, and with the last callee's cause those whose callees are
     /// all gone.
     held: HashMap<u64, Option<Cause>>,
+    /// The most targets of one `dial` (`set_most_targets`).
+    most_targets: Rc<Cell<usize>>,
 }
+
+/// How many targets a call may have at once where the node has not said:
+/// the node's default.
+pub const MOST_TARGETS: usize = 8;
 
 /// The handlers by name, with the kind of signal each is for.
 const HANDLERS: [(&str, Kind); 5] = [
@@ -531,14 +611,44 @@ impl Script {
             .map_err(problem)?;
         globals.set("__alive", alive).map_err(problem)?;
         let wanted = words.clone();
+        let most_targets = Rc::new(Cell::new(MOST_TARGETS));
+        let most = most_targets.clone();
+        // The targets as the script's `dial` made them: each its `uri`,
+        // or none for the node's route, and its times. Why not, if they
+        // cannot be called.
         let dial = lua
-            .create_function(move |_, (call, targets): (i64, mlua::Variadic<String>)| {
-                if let Ok(call) = u64::try_from(call) {
-                    wanted
-                        .borrow_mut()
-                        .push(Wanted::Dial(call, targets.into_iter().collect()));
+            .create_function(move |_, (call, list): (i64, Table)| {
+                let count = list.raw_len();
+                if count == 0 {
+                    return Ok(Some("no target".to_string()));
                 }
-                Ok(())
+                if count > most.get() {
+                    return Ok(Some(format!(
+                        "{count} targets at once, more than the {} the node takes",
+                        most.get()
+                    )));
+                }
+                let mut targets = Vec::with_capacity(count);
+                for entry in list.sequence_values::<Table>() {
+                    let entry = entry?;
+                    let time = |name: &str| -> mlua::Result<Option<Duration>> {
+                        Ok(entry
+                            .get::<Option<u32>>(name)?
+                            .map(|ms| Duration::from_millis(u64::from(ms))))
+                    };
+                    targets.push(Target {
+                        uri: entry.get("uri")?,
+                        options: Options {
+                            ring: time("ring")?,
+                            response: time("response")?,
+                            connect: time("connect")?,
+                        },
+                    });
+                }
+                if let Ok(call) = u64::try_from(call) {
+                    wanted.borrow_mut().push(Wanted::Dial(call, targets));
+                }
+                Ok(None)
             })
             .map_err(problem)?;
         globals.set("__dial", dial).map_err(problem)?;
@@ -639,7 +749,15 @@ impl Script {
             now: Instant::now(),
             live,
             held: HashMap::new(),
+            most_targets,
         })
+    }
+
+    /// The most targets a call may have at once, as the node takes them:
+    /// a longer list is an error of the script. `MOST_TARGETS` until it is
+    /// set.
+    pub fn set_most_targets(&self, most: usize) {
+        self.most_targets.set(most);
     }
 
     /// Handlers that ended with an error so far.
@@ -681,10 +799,7 @@ impl Script {
                 } => actions.word(&to, call, leg, &text),
                 Wanted::Answer(call) => actions.answer_call(call),
                 Wanted::Hangup(call, cause) => actions.end_call(call, cause),
-                Wanted::Dial(call, targets) => {
-                    let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
-                    actions.dial_all(call, &targets);
-                }
+                Wanted::Dial(call, targets) => actions.dial_all(call, targets),
                 Wanted::GiveUp(call, cause) => actions.end_callee(call, cause),
                 Wanted::Hold(call) => actions.hold_call(call),
                 Wanted::Route(call) if held => actions.route_call(call),

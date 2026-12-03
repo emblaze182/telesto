@@ -55,6 +55,7 @@ use session::{
     cause_of_status, status_of_cause, Action as CallAction, Call, Cause, Command, Description,
     Event, Family, LegId, LegState, Media, Reoffer, Role, SipMedia,
 };
+use signal::Target;
 pub use signals::Signals;
 pub use sip_dialog::SessionTimers;
 use sip_dialog::{
@@ -84,6 +85,12 @@ pub(crate) const ALLOW: &[u8] = b"INVITE, ACK, BYE, CANCEL, OPTIONS, UPDATE, PRA
 /// a stream.
 pub trait Transport {
     fn send(&mut self, bytes: &[u8], to: Flow);
+
+    /// Whether a message to `to` goes at once: over TCP or TLS, whether a
+    /// connection to its address is open. UDP always is.
+    fn ready(&self, _to: Flow) -> bool {
+        true
+    }
 }
 
 /// What a message travels over.
@@ -250,6 +257,33 @@ pub struct Config {
     pub core: u8,
     pub signals: Signals,
     pub admission: Admission,
+    pub calling: Calling,
+}
+
+/// What a call to a target may take where the module that dials it says
+/// nothing (`signal::Options`), and how many targets one call may have.
+#[derive(Clone, Copy, Debug)]
+pub struct Calling {
+    /// The most targets called at once for one call; a longer list is
+    /// not called (`signal::Actions::dial_all`). `MOST_TARGETS` by
+    /// default.
+    pub most_targets: usize,
+    /// A target's ring, response and connect times where it has none of
+    /// its own; none by default, so Timer C, Timer B and the time a
+    /// connection has to open (`StreamConfig::open_within`) bound them.
+    pub options: signal::Options,
+}
+
+/// How many targets one call may have at once by default.
+pub const MOST_TARGETS: usize = 8;
+
+impl Default for Calling {
+    fn default() -> Self {
+        Self {
+            most_targets: MOST_TARGETS,
+            options: signal::Options::default(),
+        }
+    }
 }
 
 /// When a core is busy, and what it tells new calls then. A busy
@@ -399,6 +433,24 @@ enum Due {
     SignalGiveUp(u64),
     /// A call a module holds has waited `HOLD_LIMIT` for its decision.
     Held(u64),
+    /// A callee's time of this kind is up (`signal::Options`): call, leg.
+    Callee(u64, LegId, Limit),
+}
+
+/// The times a callee has, each from when it is dialed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Limit {
+    Ring,
+    Response,
+    Connect,
+}
+
+/// A target that can be dialed: the user for its INVITE, or the
+/// caller's where `None`, where it goes, and what it may take.
+struct Reached {
+    user: Option<Box<[u8]>>,
+    flow: Flow,
+    options: signal::Options,
 }
 
 /// How long a module may hold a new call while it decides where the
@@ -531,9 +583,9 @@ struct CallSlot {
     /// the call would be routed, it is answered here.
     here: bool,
     /// A module said where this call goes, in place of the node's
-    /// route: the user and the address of each target, all called at
-    /// once; empty where none of them can be dialed.
-    targets: Option<Vec<(Box<[u8]>, SocketAddr)>>,
+    /// route: the targets, all called at once; empty where none of them
+    /// can be dialed.
+    targets: Option<Vec<Reached>>,
     /// A module holds this call while it decides where it goes
     /// (`Actions::hold_call`): it is not routed until the module says,
     /// or `HOLD_LIMIT` is over.
@@ -1005,6 +1057,7 @@ impl<T: Transport> Core<T> {
                 Due::CancelGiveUp(key, leg) => self.cancel_give_up(key, leg, media),
                 Due::SignalGiveUp(signal) => self.signal_give_up(signal, media),
                 Due::Held(key) => self.hold_over(key, media),
+                Due::Callee(key, leg, limit) => self.callee_limit(key, leg, limit, media),
             }
         }
         self.poll_modules(media);
@@ -2153,18 +2206,37 @@ impl<T: Transport> Core<T> {
 
     /// Calls `targets` for a call, all at once (`Actions::dial`,
     /// `Actions::dial_all`): each a URI whose host is an address, over
-    /// UDP, with the caller's From. For a new call, or one held, they are
-    /// where it goes; for one the node answered, they pass it on; beside
-    /// callees still called, they are called too. Targets that cannot be
-    /// dialed are left out; where none can be, the modules are told the
-    /// callee is gone.
-    pub(crate) fn dial_on<M: Media>(&mut self, key: u64, targets: &[String], media: &mut M) {
-        let reachable: Vec<(Box<[u8]>, SocketAddr)> = targets
-            .iter()
-            .take(signal::MOST_TARGETS)
-            .filter_map(|target| target_of(target.as_bytes()))
-            .filter(|(_, address)| self.advertise(Family::of(address.ip())).is_some())
-            .collect();
+    /// its transport, or the node's route, with the caller's From. For a
+    /// new call, or one held, they are where it goes; for one the node
+    /// answered, they pass it on; beside callees still called, they are
+    /// called too. Targets that cannot be dialed are left out, and a list
+    /// longer than `Calling::most_targets` is not called; where none can
+    /// be, the modules are told the callee is gone.
+    pub(crate) fn dial_on<M: Media>(&mut self, key: u64, targets: Vec<Target>, media: &mut M) {
+        let calling = self.config.calling;
+        let reachable: Vec<Reached> = if targets.len() > calling.most_targets {
+            Vec::new()
+        } else {
+            targets
+                .into_iter()
+                .filter_map(|target| {
+                    let options = target.options.or(calling.options);
+                    let (user, flow) = match &target.uri {
+                        None => (None, self.route()),
+                        Some(uri) => {
+                            let (user, flow) = target_of(uri.as_bytes())?;
+                            (Some(user), flow)
+                        }
+                    };
+                    self.advertise(Family::of(flow.peer.ip()))?;
+                    Some(Reached {
+                        user,
+                        flow,
+                        options,
+                    })
+                })
+                .collect()
+        };
         // A new call, in answer to its start: where it goes when it is
         // routed, in a moment. Or one held for this, which goes now.
         if let Some(slot) = self.calls.get_mut(&key) {
@@ -2188,18 +2260,17 @@ impl<T: Transport> Core<T> {
             return;
         }
         let mut out = Vec::new();
-        for (user, address) in reachable {
-            self.add_callee(key, user, address, media, &mut out);
+        for target in reachable {
+            self.add_callee(key, target, media, &mut out);
         }
         self.call_actions(key, out, media);
     }
 
-    /// A callee leg toward `address`, with `user` in its INVITE, dialed.
+    /// A callee leg toward a target, dialed, with its times set.
     fn add_callee<M: Media>(
         &mut self,
         key: u64,
-        user: Box<[u8]>,
-        address: SocketAddr,
+        target: Reached,
         media: &mut M,
         out: &mut Vec<CallAction>,
     ) {
@@ -2210,15 +2281,61 @@ impl<T: Transport> Core<T> {
         let callee = slot.call.add_leg(Role::Callee);
         let mut leg = SipLeg::new(
             SipMedia::new(random_u64()),
-            Flow::udp(address),
+            target.flow,
             tag,
             Box::default(),
             None,
         );
-        leg.user = Some(user);
+        leg.user = target.user;
         slot.legs.push(leg);
         slot.failed = None;
-        slot.call.dial(callee, Family::of(address.ip()), media, out);
+        let options = target.options;
+        let streamed = target.flow.protocol != Protocol::Udp;
+        for (time, limit) in [
+            (options.ring, Limit::Ring),
+            (options.response, Limit::Response),
+            (options.connect.filter(|_| streamed), Limit::Connect),
+        ] {
+            if let Some(time) = time {
+                self.wheel
+                    .set(self.now, time, Due::Callee(key, callee, limit));
+            }
+        }
+        if let Some(slot) = self.calls.get_mut(&key) {
+            slot.call
+                .dial(callee, Family::of(target.flow.peer.ip()), media, out);
+        }
+    }
+
+    /// A callee's time is up (`signal::Options`). Its ring time gives it
+    /// up as not answering, unless it has answered; its response time as
+    /// unreachable, unless it has said anything, if only 100; its connect
+    /// time likewise, unless its connection is open.
+    fn callee_limit<M: Media>(&mut self, key: u64, leg: LegId, limit: Limit, media: &mut M) {
+        let Some(slot) = self.calls.get_mut(&key).filter(|slot| !slot.done) else {
+            return;
+        };
+        let calling = slot.call.role(leg) == Some(Role::Callee)
+            && matches!(
+                slot.call.leg_state(leg),
+                Some(LegState::Connecting | LegState::Early)
+            );
+        let Some(sip) = slot.legs.get(leg).filter(|_| calling) else {
+            return;
+        };
+        let silent = sip
+            .invite_tx
+            .is_none_or(|id| self.transactions.unanswered(id));
+        let cause = match limit {
+            Limit::Ring => Cause::NoAnswer,
+            Limit::Response if silent => Cause::Unreachable,
+            Limit::Connect if silent && !self.transport.ready(sip.peer) => Cause::Unreachable,
+            _ => return,
+        };
+        slot.ended_by = None;
+        let mut out = Vec::new();
+        slot.call.leave(leg, cause, media, &mut out);
+        self.call_actions(key, out, media);
     }
 
     fn call_actions<M: Media>(&mut self, key: u64, mut out: Vec<CallAction>, media: &mut M) {
@@ -2254,27 +2371,22 @@ impl<T: Transport> Core<T> {
                         if targets.is_empty() {
                             self.no_callee_left(key, None, Cause::Unreachable, media, &mut out);
                         }
-                        for (user, address) in targets {
-                            self.add_callee(key, user, address, media, &mut out);
+                        for target in targets {
+                            self.add_callee(key, target, media, &mut out);
                         }
                         index += 1;
                         continue;
                     }
                     let route = self.route();
-                    let family = Family::of(route.peer.ip());
-                    if self.advertise(family).is_none() {
+                    if self.advertise(Family::of(route.peer.ip())).is_none() {
                         self.no_callee_left(key, None, Cause::Unreachable, media, &mut out);
-                    } else if let Some(slot) = self.calls.get_mut(&key) {
-                        slot.failed = None;
-                        let callee = slot.call.add_leg(Role::Callee);
-                        slot.legs.push(SipLeg::new(
-                            SipMedia::new(random_u64()),
-                            route,
-                            self.idents.token(),
-                            Box::default(),
-                            None,
-                        ));
-                        slot.call.dial(callee, family, media, &mut out);
+                    } else {
+                        let target = Reached {
+                            user: None,
+                            flow: route,
+                            options: self.config.calling.options,
+                        };
+                        self.add_callee(key, target, media, &mut out);
                     }
                 }
                 CallAction::Route(Some(cause)) => {
@@ -3534,7 +3646,7 @@ fn leading_number(value: &[u8]) -> Option<u32> {
 /// The user and the address of a target a module gives, `sip:user@host`
 /// or `sip:host` with an address for its host and a port or 5060; `None`
 /// for one that is not so.
-fn target_of(target: &[u8]) -> Option<(Box<[u8]>, SocketAddr)> {
+fn target_of(target: &[u8]) -> Option<(Box<[u8]>, Flow)> {
     let user = user_of(target);
     if !plain_user(user) {
         return None;
@@ -3545,12 +3657,38 @@ fn target_of(target: &[u8]) -> Option<(Box<[u8]>, SocketAddr)> {
         None => rest,
     };
     let host = core::str::from_utf8(host).ok()?;
-    let host = host.split([';', '?', '>']).next().unwrap_or(host);
-    let address = host.parse::<SocketAddr>().ok().or_else(|| {
+    let host = host.split(['?', '>']).next().unwrap_or(host);
+    let mut parts = host.split(';');
+    let host = parts.next().unwrap_or(host);
+    // Its transport parameter, UDP where it has none (RFC 3263 4.1).
+    let mut protocol = Protocol::Udp;
+    for parameter in parts {
+        let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        if name.trim().eq_ignore_ascii_case("transport") {
+            protocol = match value.trim().to_ascii_lowercase().as_str() {
+                "udp" => Protocol::Udp,
+                "tcp" => Protocol::Tcp,
+                "tls" => Protocol::Tls,
+                _ => return None,
+            };
+        }
+    }
+    let port = match protocol {
+        Protocol::Tls => 5061,
+        Protocol::Udp | Protocol::Tcp => 5060,
+    };
+    let peer = host.parse::<SocketAddr>().ok().or_else(|| {
         let ip = host.trim_start_matches('[').trim_end_matches(']');
-        Some(SocketAddr::new(ip.parse().ok()?, 5060))
+        Some(SocketAddr::new(ip.parse().ok()?, port))
     })?;
-    Some((user.into(), address))
+    Some((
+        user.into(),
+        Flow {
+            protocol,
+            peer,
+            connection: 0,
+        },
+    ))
 }
 
 fn user_of(uri: &[u8]) -> &[u8] {
@@ -3657,6 +3795,10 @@ impl Net {
 }
 
 impl Transport for Net {
+    fn ready(&self, to: Flow) -> bool {
+        to.protocol == Protocol::Udp || self.streams.ready(to)
+    }
+
     fn send(&mut self, bytes: &[u8], to: Flow) {
         match to.protocol {
             Protocol::Udp => self.udp.send(bytes, to),

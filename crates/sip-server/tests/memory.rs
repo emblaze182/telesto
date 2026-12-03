@@ -7,7 +7,8 @@
 //! the timers have run out.
 
 use session::{Endpoint, Family, Media, MediaError};
-use sip_server::{Admission, Config, Core, Flow, Holding, Protocol, Signals, Transport};
+use signal::{Actions, Kind, Module, Signal, Target, Verdict};
+use sip_server::{Admission, Calling, Config, Core, Flow, Holding, Protocol, Signals, Transport};
 use srtp::{MasterKey, Suite};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::SocketAddr;
@@ -159,6 +160,7 @@ impl Bench {
                 core: 0,
                 signals: Signals::default(),
                 admission: Admission::default(),
+                calling: Default::default(),
             },
             Capture::default(),
             now,
@@ -339,4 +341,162 @@ fn what_the_core_holds_at_a_steady_rate() {
         peak_timers,
         peak / rate as isize
     );
+}
+
+/// A module that sends every new call to the same targets, all at once.
+struct Group(Vec<Target>);
+
+impl Module for Group {
+    fn kinds(&self) -> &[Kind] {
+        &[Kind::CallStarted]
+    }
+
+    fn signal(&mut self, signal: &Signal<'_>, actions: &mut Actions) -> Verdict {
+        actions.dial_all(signal.call.unwrap(), self.0.clone());
+        Verdict::NotMine
+    }
+}
+
+/// The address of target `at` of a ring group.
+fn member(at: usize) -> String {
+    format!("198.51.{}.{}:5060", 100 + at / 250, 1 + at % 250)
+}
+
+impl Bench {
+    /// A core whose module sends every call to `targets` at once.
+    fn group(targets: usize) -> Self {
+        let now = Instant::now();
+        let group = (0..targets)
+            .map(|at| Target::from(format!("sip:m{at}@{}", member(at)).as_str()))
+            .collect();
+        let core = Core::with_modules(
+            Config {
+                port: 5060,
+                advertise_v4: Some("192.0.2.1".parse().unwrap()),
+                advertise_v6: None,
+                route: CALLEE.parse().unwrap(),
+                route_protocol: Protocol::Udp,
+                tcp_port: 5060,
+                tls_port: 5061,
+                timers: Default::default(),
+                session_timers: None,
+                timer_c: sip_server::TIMER_C,
+                core: 0,
+                signals: Signals::default(),
+                admission: Admission::default(),
+                calling: Calling {
+                    most_targets: targets,
+                    ..Calling::default()
+                },
+            },
+            Capture::default(),
+            now,
+            vec![Box::new(Group(group))],
+        );
+        Self {
+            core,
+            media: NoMedia::default(),
+            now,
+        }
+    }
+
+    /// A call to the group, every member ringing: our INVITE to each, and
+    /// the number of messages sent.
+    fn ring(&mut self, n: usize, targets: usize) -> (Vec<String>, usize) {
+        let invite = format!(
+            "INVITE sip:4100@192.0.2.1 SIP/2.0\r\nVia: SIP/2.0/UDP {CALLER};branch=z9hG4bKi{n}\r\n\
+Max-Forwards: 70\r\nFrom: <sip:alice@192.0.2.10>;tag=a{n}\r\nTo: <sip:4100@192.0.2.1>\r\n\
+Call-ID: g{n}@memory\r\nCSeq: 1 INVITE\r\nContact: <sip:alice@{CALLER}>\r\n\
+Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{SDP}",
+            SDP.len()
+        );
+        let sent = self.receive(&invite, CALLER);
+        let mut messages = sent.len();
+        let invites: Vec<String> = (0..targets)
+            .map(|at| Self::find(&sent, "INVITE ", &member(at)))
+            .collect();
+        for (at, ours) in invites.iter().enumerate() {
+            messages += self
+                .receive(&answer(ours, "180 Ringing", ""), &member(at))
+                .len();
+        }
+        (invites, messages)
+    }
+
+    /// The first member answers, the others are cancelled, and the call
+    /// is hung up: the number of messages sent.
+    fn answer_first(&mut self, n: usize, invites: &[String]) -> usize {
+        let sent = self.receive(&answer(&invites[0], "200 OK", SDP), &member(0));
+        let mut messages = sent.len();
+        let ok = Self::find(&sent, "SIP/2.0 200", CALLER);
+        for (at, ours) in invites.iter().enumerate().skip(1) {
+            let cancel = Self::find(&sent, "CANCEL ", &member(at));
+            messages += self
+                .receive(&answer(&cancel, "200 OK", ""), &member(at))
+                .len();
+            messages += self
+                .receive(&answer(ours, "487 Request Terminated", ""), &member(at))
+                .len();
+        }
+        let to = header(&ok, "To").to_string();
+        let in_dialog = |method: &str, cseq: u32, branch: &str| {
+            format!(
+                "{method} sip:telesto@192.0.2.1:5060 SIP/2.0\r\nVia: SIP/2.0/UDP {CALLER};branch=z9hG4bK{branch}{n}\r\n\
+Max-Forwards: 70\r\nFrom: <sip:alice@192.0.2.10>;tag=a{n}\r\nTo: {to}\r\nCall-ID: g{n}@memory\r\n\
+CSeq: {cseq} {method}\r\nContent-Length: 0\r\n\r\n"
+            )
+        };
+        messages += self.receive(&in_dialog("ACK", 1, "k"), CALLER).len();
+        let sent = self.receive(&in_dialog("BYE", 2, "b"), CALLER);
+        messages += sent.len();
+        let bye = Self::find(&sent, "BYE ", &member(0));
+        messages += self.receive(&answer(&bye, "200 OK", ""), &member(0)).len();
+        messages
+    }
+}
+
+/// What a ring group costs the core, by its size: the time of a whole
+/// call (every member rings, the first answers, the others are
+/// cancelled, the call is hung up), the bytes a call holds while its
+/// members ring, the relay endpoints it takes and the messages it sends.
+/// Printed; run with `cargo test --release -p sip-server --test memory --
+/// --ignored --nocapture ring_group`.
+#[test]
+#[ignore]
+fn what_a_ring_group_costs() {
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    const CALLS: usize = 200;
+    println!("targets  core us/call  bytes/ringing call  endpoints/call  messages/call");
+    for targets in [1usize, 8, 100] {
+        let mut bench = Bench::group(targets);
+        // One call first, so what grows once has grown.
+        let (invites, _) = bench.ring(usize::MAX, targets);
+        bench.answer_first(usize::MAX, &invites);
+        bench.advance(Duration::from_secs(200));
+        let (base, endpoints) = (live(), bench.media.0);
+        let started = Instant::now();
+        let mut messages = 0;
+        let mut ringing = Vec::with_capacity(CALLS);
+        for n in 0..CALLS {
+            let (invites, sent) = bench.ring(n, targets);
+            messages += sent;
+            ringing.push(invites);
+        }
+        let held = (live() - base) / CALLS as isize;
+        for (n, invites) in ringing.iter().enumerate() {
+            messages += bench.answer_first(n, invites);
+        }
+        let took = started.elapsed();
+        assert_eq!(bench.core.calls(), 0, "every call has ended");
+        println!(
+            "{targets:>7}  {:>12.1}  {held:>18}  {:>14}  {:>13}",
+            took.as_secs_f64() * 1e6 / CALLS as f64,
+            (bench.media.0 - endpoints) / CALLS as u64,
+            messages / CALLS,
+        );
+        bench.advance(Duration::from_secs(200));
+        assert_eq!(bench.core.held(), Holding::default());
+    }
 }

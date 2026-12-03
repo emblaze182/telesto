@@ -65,6 +65,7 @@ fn a_connection_that_waited_while_accept_failed_is_taken_at_the_next_sweep() {
         core: 0,
         signals: Default::default(),
         admission: Default::default(),
+        calling: Default::default(),
     };
     let streams = StreamConfig {
         tcp: Some(tcp),

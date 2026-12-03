@@ -339,6 +339,7 @@ impl Server {
                 core: 0,
                 signals: Default::default(),
                 admission: Default::default(),
+                calling: Default::default(),
             };
             let stop = Arc::new(Stop::new());
             let flag = stop.clone();
@@ -1452,6 +1453,7 @@ fn a_core_that_panics_stops_them_all() {
             core: 0,
             signals: Default::default(),
             admission: Default::default(),
+            calling: Default::default(),
         };
         let stop = Arc::new(Stop::new());
         let flag = stop.clone();
@@ -1544,6 +1546,7 @@ fn the_relay_is_woken_per_batch_not_per_command() {
         core: 0,
         signals: Default::default(),
         admission: Default::default(),
+        calling: Default::default(),
     };
     let (relay, events) = Relay::start(media_relay::Config {
         addresses: vec!["127.0.0.1".parse().unwrap()],

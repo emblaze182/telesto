@@ -167,11 +167,12 @@ or that it ends. These are the ways to say it.
 | `call:dial(target)` | Sends the call to `"sip:user@address"` and waits for the answer. Returns the callee's leg |
 | `call:dial()` | Sends the call on as dialled, by `--route`, and waits for the answer |
 | `call:dial(target, ms)` | The same with a time limit. Returns `nil, "timeout"` when the callee did not answer in time |
-| `call:dial({target, target, ...}, ms)` | Calls all of them at once, up to 8. Returns the leg of the first to answer; the others are cancelled |
-| `call:start(target)` | Starts the call to a target, or a list, and returns at once. What becomes of it comes from `call:wait` |
+| `call:dial({target, target, ...}, ms)` | Calls all of them at once, up to `--most-targets` (8 by default). Returns the leg of the first to answer; the others are cancelled |
+| `call:dial(target, options)` | With options for calling in place of the time: see [Options for calling](#options-for-calling) |
+| `call:start(target, options)` | Starts the call to a target, or a list, and returns at once. What becomes of it comes from `call:wait` |
 | `call:answer()` | telesto answers the call itself. Returns the caller's leg, or `nil` |
 | `call:bridge(target)` | For a call telesto answered: passes it on, to one target or a list, and returns when that is over |
-| `call:bridge(target, ms)` | The same with a time for the callee to answer in |
+| `call:bridge(target, ms)` | The same with a time for the callee to answer in, or with options in place of the time |
 | `call:giveup(cause)` | Gives up the callees that are being called, or the one joined |
 | `call:hangup(cause)` | Ends the call |
 
@@ -185,6 +186,50 @@ While several callees are called, the caller hears the early media of
 one at a time: of the first that sends it, and if that one goes, of
 another that sent it meanwhile. A target that cannot be dialled, such
 as one with no address for its host, is left out of a list.
+
+A target goes over UDP unless it says otherwise: `;transport=tcp` and
+`;transport=tls` call it over TCP and TLS, to port 5060 and 5061 where
+it names none. TLS needs the node's certificates (see
+[Options](options.md)). A target with another transport, or a `sips:`
+URI, cannot be dialled yet.
+
+```lua
+call:dial({ "sip:desk@192.0.2.30;transport=tcp", "sip:unit@192.0.2.31:5071;transport=tls" })
+```
+
+### Options for calling
+
+How long a call to a target may take, each in milliseconds from when
+it is dialled:
+
+| Option | When it is up |
+|---|---|
+| `ring` | The target has not answered: it is cancelled, as `"no_answer"` |
+| `response` | The target has said nothing, not even 100 Trying: it is given up as `"unreachable"` |
+| `connect` | Over TCP or TLS, its connection has not opened: it is given up as `"unreachable"` |
+
+Options in a table in place of the time hold for every target of the
+call; a target in a table with its URI first has its own, which come
+first. Where neither says, the node's hold (`--ring-within`,
+`--response-within`, `--connect-within`). A target's `connect` can only
+be shorter than the node's, as every call to that address shares one
+connection.
+
+```lua
+call:dial({
+  "sip:desk1@192.0.2.30",
+  { "sip:desk2@192.0.2.31;transport=tls", ring = 15000, connect = 2000 },
+}, { ring = 30000, response = 4000 })
+
+-- As dialled, by --route, with a ring time.
+call:dial(call.to, { ring = 20000 })
+```
+
+Unlike the time for the whole `dial`, which gives `nil, "timeout"`, each
+of these gives one target up; `dial` returns when none is left, with
+why of the last. A list longer than `--most-targets`, an option of
+another name, and a time that is not a whole number above 0 are errors
+of the script, at its line.
 
 `bridge` returns two values:
 

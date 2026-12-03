@@ -3,7 +3,7 @@
 //! is stopped without harm.
 
 use script::Script;
-use signal::{Action, Actions, Cause, Key, Kind, Module, Signal, SignalId, To, Verdict};
+use signal::{Action, Actions, Cause, Key, Kind, Module, Signal, SignalId, Target, To, Verdict};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -364,7 +364,10 @@ fn did(actions: &mut Actions) -> Vec<Did> {
             Action::AnswerCall(call) => Did::Answer(call),
             Action::EndCall(call, cause) => Did::Hangup(call, cause),
             // Several targets, with spaces between.
-            Action::Dial { call, targets } => Did::Dial(call, targets.join(" ")),
+            Action::Dial { call, targets } => Did::Dial(
+                call,
+                targets.iter().map(shown).collect::<Vec<_>>().join(" "),
+            ),
             Action::EndCallee(call, cause) => Did::GiveUp(call, cause),
             Action::HoldCall(call) => Did::Hold(call),
             Action::RouteCall(call) => Did::Route(call),
@@ -377,6 +380,24 @@ fn did(actions: &mut Actions) -> Vec<Did> {
             other => panic!("{other:?}"),
         })
         .collect()
+}
+
+/// A target as a test reads it: its URI, or `route`, and its options
+/// in braces where it has any.
+fn shown(target: &Target) -> String {
+    let uri = target.uri.clone().unwrap_or_else(|| "route".into());
+    let options: Vec<String> = [
+        ("ring", target.options.ring),
+        ("response", target.options.response),
+        ("connect", target.options.connect),
+    ]
+    .into_iter()
+    .filter_map(|(name, time)| Some(format!("{name}={}", time?.as_millis())))
+    .collect();
+    match options.is_empty() {
+        true => uri,
+        false => format!("{uri}{{{}}}", options.join(",")),
+    }
 }
 
 /// A script with a call to 4200 from 17 that it has just been told of.
@@ -1343,4 +1364,133 @@ fn a_dial_whose_time_is_up_gives_its_callees_up_and_says_timeout() {
             "sip:one@192.0.2.31 sip:two@192.0.2.32".into()
         )]
     );
+}
+
+/// Options for calling: for every target of a `dial`, `start` or
+/// `bridge` in a table in place of the time, and for one target in a
+/// table with its URI first; a target's own come first. The node's route
+/// takes them too.
+#[test]
+fn a_script_gives_its_targets_options() {
+    let mut c = Calling::new(
+        r#"
+        function on_call(call)
+          call:dial({
+            "sip:a@192.0.2.31",
+            { "sip:b@192.0.2.32;transport=tls", ring = 15000, connect = 2000 },
+          }, { ring = 30000, response = 4000 })
+        end
+    "#,
+    );
+    assert_eq!(
+        c.start(b"sip:4200@node"),
+        [Did::Dial(
+            42,
+            "sip:a@192.0.2.31{ring=30000,response=4000} \
+             sip:b@192.0.2.32;transport=tls{ring=15000,response=4000,connect=2000}"
+                .into()
+        )]
+    );
+
+    // The node's route, with options, and a party.
+    let mut c = Calling::new("function on_call(call) call:start(call.to, { ring = 20000 }) end");
+    assert_eq!(
+        c.start(b"sip:4200@node"),
+        [Did::Dial(42, "route{ring=20000}".into())]
+    );
+    let mut c = Calling::new(
+        "function on_call(call) call:dial({ call.to, { 'sip:b@192.0.2.32', response = 900 } }) end",
+    );
+    assert_eq!(
+        c.start(b"sip:4200@node"),
+        [Did::Dial(42, "route sip:b@192.0.2.32{response=900}".into())]
+    );
+    // Without options, the node's route as before.
+    let mut c = Calling::new("function on_call(call) call:sleep(10) call:dial(call.to) end");
+    c.start(b"sip:4200@node");
+    assert_eq!(c.after(10), [Did::Route(42)]);
+
+    // A call the node answered, passed on with options; a time alone is
+    // still the time of the whole.
+    let mut c = Calling::new(
+        r#"
+        function on_call(call)
+          call:answer()
+          local came, why = call:bridge("sip:a@192.0.2.31", { ring = 5000 })
+          log(tostring(came) .. " " .. why)
+          came, why = call:bridge("sip:b@192.0.2.32", 1000)
+          log(tostring(came) .. " " .. why)
+        end
+    "#,
+    );
+    c.start(b"sip:4200@node");
+    assert_eq!(
+        c.answered(),
+        [Did::Dial(42, "sip:a@192.0.2.31{ring=5000}".into())]
+    );
+    assert_eq!(
+        c.signal(&all_gone(1, Cause::NoAnswer)),
+        [Did::Dial(42, "sip:b@192.0.2.32".into())]
+    );
+    assert_eq!(c.after(1_000), [Did::GiveUp(42, Cause::NoAnswer)]);
+    assert_eq!(c.script.errors(), 0);
+}
+
+/// Options and targets that cannot be are errors at the script's line,
+/// and so is a list longer than the node takes at once.
+#[test]
+fn wrong_options_and_too_many_targets_are_errors_of_the_script() {
+    for (dial, why) in [
+        (
+            "call:dial('sip:a@192.0.2.31', { rnig = 1000 })",
+            "no option 'rnig'",
+        ),
+        (
+            "call:dial('sip:a@192.0.2.31', { ring = 0 })",
+            "ring is a time",
+        ),
+        (
+            "call:dial('sip:a@192.0.2.31', { ring = 1.5 })",
+            "ring is a time",
+        ),
+        (
+            "call:dial('sip:a@192.0.2.31', { response = 'soon' })",
+            "response is a time",
+        ),
+        (
+            "call:dial({ 'sip:a@192.0.2.31', { 'sip:b@192.0.2.32', connect = -1 } })",
+            "connect is a time",
+        ),
+        (
+            "call:start('sip:a@192.0.2.31', 'fast')",
+            "options are a table",
+        ),
+        (
+            "call:dial({ 'sip:a@192.0.2.31', 'sip:b@192.0.2.32', ring = 100 })",
+            "a target with options has one URI",
+        ),
+        ("call:dial({ 'sip:a@192.0.2.31', 42 })", "a target is"),
+        ("call:dial({})", "no target"),
+        (
+            "call:dial({ 'sip:a@192.0.2.31', 'sip:b@192.0.2.32', 'sip:c@192.0.2.33' })",
+            "3 targets at once, more than the 2",
+        ),
+    ] {
+        let mut c = Calling::new(&format!("function on_call(call)\n  {dial}\nend\n"));
+        c.script.set_most_targets(2);
+        assert_eq!(c.start(b"sip:4200@node"), [], "{dial}");
+        assert_eq!(c.script.errors(), 1, "{dial}");
+        let lines = c.lines.borrow();
+        assert!(lines[0].contains("test.lua\"]:2:"), "{dial}: {lines:?}");
+        assert!(
+            lines[0].contains(&format!("dial: {why}")),
+            "{dial}: {lines:?}"
+        );
+    }
+    // 8 by default.
+    let mut c = Calling::new(
+        "function on_call(call) local t = {} for n = 1, 9 do t[n] = 'sip:a@192.0.2.31' end call:dial(t) end",
+    );
+    c.start(b"sip:4200@node");
+    assert!(c.lines.borrow()[0].contains("9 targets at once, more than the 8"));
 }

@@ -143,6 +143,8 @@ pub struct Scripts {
     log: Log,
     /// Errors of versions let go.
     errors: u64,
+    /// The most targets of one call at once, for every version.
+    most_targets: usize,
 }
 
 impl Scripts {
@@ -168,7 +170,18 @@ impl Scripts {
             older: Vec::new(),
             log,
             errors: 0,
+            most_targets: crate::MOST_TARGETS,
         })
+    }
+
+    /// The most targets a call may have at once, as the node takes them,
+    /// in every version (`Script::set_most_targets`).
+    pub fn set_most_targets(&mut self, most: usize) {
+        self.most_targets = most;
+        self.newest.script.set_most_targets(most);
+        for loaded in &self.older {
+            loaded.script.set_most_targets(most);
+        }
     }
 
     /// Versions loaded on this core: the newest, and the older ones that
@@ -200,6 +213,7 @@ impl Scripts {
         self.seen = number;
         match version.load(&self.log) {
             Ok(script) => {
+                script.set_most_targets(self.most_targets);
                 let before = std::mem::replace(&mut self.newest, Loaded::new(script));
                 if before.calls.is_empty() {
                     self.errors += before.script.errors();

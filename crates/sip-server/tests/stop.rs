@@ -546,3 +546,128 @@ fn the_check_says_whether_a_script_loads_without_starting_a_node() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("none.lua"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What a call to a target may take is the program's to set:
+/// `--ring-within` gives up a callee that rings too long, and the caller
+/// hears 480 long before Timer C; a script's list longer than
+/// `--most-targets` is an error of the script; a time or a limit that
+/// cannot be stops the start.
+#[test]
+fn the_times_and_targets_of_a_call_are_the_programs_to_set() {
+    use std::io::BufRead;
+    let dir = records_dir("calling");
+    let file = dir.join("calls.lua");
+    std::fs::write(
+        &file,
+        "function on_call(call)\n  if call.to.user == '4200' then\n    \
+         call:dial({ 'sip:a@127.0.0.1', 'sip:b@127.0.0.1', 'sip:c@127.0.0.1' })\n  end\nend\n",
+    )
+    .unwrap();
+    let callee = Phone::new();
+    let caller = Phone::new();
+    let mut node = Node::start_with(
+        callee.me,
+        &dir,
+        37_600,
+        &[
+            "--ring-within",
+            "300",
+            "--most-targets",
+            "2",
+            "--script",
+            file.to_str().unwrap(),
+        ],
+        Stdio::piped(),
+    );
+    let stderr = node.child.stderr.take().unwrap();
+    let (lines, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = lines.send(line);
+        }
+    });
+    let ack = |answer: &str, call: &str| {
+        let ack = request("ACK", &caller, call, 1, header(answer, "To"), "")
+            .replace("branch=z9hG4bKACK", "branch=z9hG4bKINVITE");
+        caller.send(&ack, node.sip);
+    };
+
+    // The node's route rings past --ring-within.
+    caller.send(
+        &request(
+            "INVITE",
+            &caller,
+            "ring@test",
+            1,
+            "<sip:4100@127.0.0.1>",
+            &sdp(40_000),
+        ),
+        node.sip,
+    );
+    let incoming = callee.expect("INVITE ").expect("our INVITE to the callee");
+    callee.answer(&incoming, "180 Ringing", "bob", "", node.sip);
+    let rang = Instant::now();
+    let cancel = callee
+        .expect("CANCEL ")
+        .expect("cancelled by --ring-within");
+    let took = rang.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    callee.answer(&cancel, "200 OK", "bob", "", node.sip);
+    callee.answer(&incoming, "487 Request Terminated", "bob", "", node.sip);
+    let answer = caller.expect("SIP/2.0 480").expect("480 to the caller");
+    ack(&answer, "ring@test");
+
+    // Three targets where the node takes two: an error of the script,
+    // at its line, and the call goes by the node's route.
+    caller.send(
+        &request(
+            "INVITE",
+            &caller,
+            "many@test",
+            1,
+            "<sip:4200@127.0.0.1>",
+            &sdp(40_002),
+        ),
+        node.sip,
+    );
+    let line = loop {
+        match seen.recv_timeout(Duration::from_secs(5)) {
+            Ok(line) if line.contains("targets at once") => break line,
+            Ok(_) => {}
+            Err(_) => panic!("telesto did not say the list was too long"),
+        }
+    };
+    assert!(line.contains("calls.lua\"]:3:"), "{line}");
+    assert!(
+        line.contains("3 targets at once, more than the 2"),
+        "{line}"
+    );
+    let incoming = callee.expect("INVITE ").expect("by the node's route");
+    callee.answer(&incoming, "486 Busy Here", "bob2", "", node.sip);
+    let answer = caller.expect("SIP/2.0 486").expect("486 to the caller");
+    ack(&answer, "many@test");
+    node.signal("TERM");
+    assert!(node
+        .exited_within(Duration::from_secs(5))
+        .is_some_and(|status| status.success()));
+
+    for (flag, value) in [
+        ("--most-targets", "0"),
+        ("--ring-within", "0"),
+        ("--response-within", "soon"),
+        ("--connect-within", "0"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_telesto"))
+            .args(["--listen", "127.0.0.1:0", "--advertise", "127.0.0.1"])
+            .args(["--route", &callee.me.to_string(), flag, value])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{flag} {value}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains(flag), "{flag} {value}: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

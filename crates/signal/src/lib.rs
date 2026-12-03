@@ -50,7 +50,7 @@
 #![forbid(unsafe_code)]
 
 pub use audio::{Report, Stage};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// What kind of signal it is. More kinds can be added; a module that does
 /// not name a kind never sees it.
@@ -361,7 +361,7 @@ pub enum Action {
     EndCall(u64, Cause),
     /// Call these targets for a call, all at once (`Actions::dial`,
     /// `Actions::dial_all`).
-    Dial { call: u64, targets: Vec<String> },
+    Dial { call: u64, targets: Vec<Target> },
     /// Give up the callees of this call (`Actions::end_callee`).
     EndCallee(u64, Cause),
     /// Hold this new call while the module decides (`Actions::hold_call`).
@@ -370,8 +370,64 @@ pub enum Action {
     RouteCall(u64),
 }
 
-/// The most targets called at once for one call (`Actions::dial_all`).
-pub const MOST_TARGETS: usize = 8;
+/// Where a call goes: a target's URI, or the node's route, with what a
+/// call to it may take.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Target {
+    /// `"sip:user@address"`, with `;transport=tcp` or `tls` for those;
+    /// `None` for the node's route, as dialed.
+    pub uri: Option<String>,
+    pub options: Options,
+}
+
+impl Target {
+    /// The node's route, as dialed, with these options.
+    pub fn route(options: Options) -> Self {
+        Self { uri: None, options }
+    }
+
+    /// A URI, with these options.
+    pub fn with(uri: &str, options: Options) -> Self {
+        Self {
+            uri: Some(uri.to_string()),
+            options,
+        }
+    }
+}
+
+impl From<&str> for Target {
+    fn from(uri: &str) -> Self {
+        Self::with(uri, Options::default())
+    }
+}
+
+/// How long a call to a target may take. Each that is `None` is the
+/// node's (its settings); a callee is given up when its time is up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// For its answer, from when it is dialed; then it is given up as
+    /// `Cause::NoAnswer`.
+    pub ring: Option<Duration>,
+    /// For its first response, a 100 included, from when it is dialed;
+    /// then it is given up as `Cause::Unreachable`.
+    pub response: Option<Duration>,
+    /// For a connection to it to open, over TCP or TLS, from when it is
+    /// dialed; then it is given up as `Cause::Unreachable`. It can only
+    /// shorten the node's time for a connection, which every call to
+    /// that address shares.
+    pub connect: Option<Duration>,
+}
+
+impl Options {
+    /// Each of these, or where it is `None`, that of `under`.
+    pub fn or(self, under: Options) -> Options {
+        Options {
+            ring: self.ring.or(under.ring),
+            response: self.response.or(under.response),
+            connect: self.connect.or(under.connect),
+        }
+    }
+}
 
 /// The actions of one module call.
 #[derive(Default)]
@@ -525,24 +581,18 @@ impl Actions {
     /// Asked again while callees of the call are still called, it calls
     /// this one beside them (`dial_all`).
     pub fn dial(&mut self, call: u64, target: &str) {
-        self.dial_all(call, &[target]);
+        self.dial_all(call, vec![Target::from(target)]);
     }
 
     /// Calls several targets at once, each as `dial` calls one: the
     /// first to answer is joined and the others are cancelled. The caller
     /// hears one callee's early media at a time. A target that cannot be
-    /// dialed is left out; when none can be, it is as for `dial`. Up to
-    /// `MOST_TARGETS`; more are left out. `Kind::CalleeEnded` comes once,
-    /// when none is left.
-    pub fn dial_all(&mut self, call: u64, targets: &[&str]) {
-        self.0.push(Action::Dial {
-            call,
-            targets: targets
-                .iter()
-                .take(MOST_TARGETS)
-                .map(|target| target.to_string())
-                .collect(),
-        });
+    /// dialed is left out; when none can be, it is as for `dial`. A
+    /// list longer than the node takes at once is not called at all, as
+    /// for a target that cannot be dialed. `Kind::CalleeEnded` comes
+    /// once, when none is left. Each target has its own options.
+    pub fn dial_all(&mut self, call: u64, targets: Vec<Target>) {
+        self.0.push(Action::Dial { call, targets });
     }
 
     /// Gives up the callees of a call: those being called, or the one

@@ -3,9 +3,12 @@
 //! Contact and the timers. Real connections are in `net.rs`.
 
 use session::{Endpoint, Family, Media, MediaError};
-use sip_server::{Config, Core, Flow, Holding, Protocol, Taken, Transport};
+use signal::{Actions, Cause, Kind, Module, Options, Signal, Target, Verdict};
+use sip_server::{Calling, Config, Core, Flow, Holding, Protocol, Taken, Transport};
 use srtp::{MasterKey, Suite};
+use std::cell::RefCell;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -51,13 +54,18 @@ impl Media for FakeMedia {
     }
 }
 
+/// What the core sent, and the addresses whose connections do not open.
 #[derive(Default)]
-struct Capture(Vec<(String, Flow)>);
+struct Capture(Vec<(String, Flow)>, Vec<SocketAddr>);
 
 impl Transport for Capture {
     fn send(&mut self, bytes: &[u8], to: Flow) {
         self.0
             .push((String::from_utf8_lossy(bytes).into_owned(), to));
+    }
+
+    fn ready(&self, to: Flow) -> bool {
+        !self.1.contains(&to.peer)
     }
 }
 
@@ -131,9 +139,23 @@ impl Harness {
         route_protocol: Protocol,
         session_timers: Option<sip_server::SessionTimers>,
     ) -> Self {
+        Self::with_modules(
+            route_protocol,
+            session_timers,
+            Calling::default(),
+            Vec::new(),
+        )
+    }
+
+    fn with_modules(
+        route_protocol: Protocol,
+        session_timers: Option<sip_server::SessionTimers>,
+        calling: Calling,
+        modules: Vec<Box<dyn Module>>,
+    ) -> Self {
         let now = Instant::now();
         Self {
-            core: Core::new(
+            core: Core::with_modules(
                 Config {
                     port: 5060,
                     advertise_v4: Some("192.0.2.1".parse().unwrap()),
@@ -148,9 +170,11 @@ impl Harness {
                     core: 0,
                     signals: Default::default(),
                     admission: Default::default(),
+                    calling,
                 },
                 Capture::default(),
                 now,
+                modules,
             ),
             media: FakeMedia::default(),
             now,
@@ -653,4 +677,305 @@ fn a_transport_failure_leaves_a_call_that_already_rings() {
             .any(|(text, to)| text.starts_with("SIP/2.0 200") && *to == from),
         "{sent:?}"
     );
+}
+
+/// A module that sends every new call to its targets, and notes the
+/// callees' end as the modules are told of it.
+struct Dialer {
+    targets: Vec<Target>,
+    gone: Gone,
+}
+
+impl Module for Dialer {
+    fn kinds(&self) -> &[Kind] {
+        &[Kind::CallStarted, Kind::CalleeEnded]
+    }
+
+    fn signal(&mut self, signal: &Signal<'_>, actions: &mut Actions) -> Verdict {
+        match signal.kind {
+            Kind::CallStarted => actions.dial_all(signal.call.unwrap(), self.targets.clone()),
+            _ => self.gone.borrow_mut().push((signal.leg, signal.cause)),
+        }
+        Verdict::NotMine
+    }
+}
+
+type Gone = Rc<RefCell<Vec<(Option<usize>, Option<Cause>)>>>;
+
+/// A call over TCP that a module sends to `targets`, with the node's
+/// `calling`; connections to `unopened` do not open. The INVITEs to the
+/// targets, as sent.
+fn dialed(
+    targets: Vec<Target>,
+    calling: Calling,
+    unopened: &[&str],
+) -> (Harness, Gone, Vec<(String, Flow)>) {
+    let gone = Gone::default();
+    let module = Dialer {
+        targets,
+        gone: gone.clone(),
+    };
+    let mut h = Harness::with_modules(Protocol::Udp, None, calling, vec![Box::new(module)]);
+    h.core.transport().1 = unopened.iter().map(|at| at.parse().unwrap()).collect();
+    h.stream(invite("TCP").as_bytes(), tcp(caller(), 17));
+    let invites = h
+        .sent()
+        .into_iter()
+        .filter(|(text, _)| text.starts_with("INVITE "))
+        .collect();
+    (h, gone, invites)
+}
+
+fn ms(ms: u64) -> Option<Duration> {
+    Some(Duration::from_millis(ms))
+}
+
+/// A target's transport is honoured: `;transport=tcp` and `tls` go over
+/// those, to 5060 and 5061 where no port is given, and say so in the
+/// Request-URI, Via and Contact with our port for it; a target with
+/// another transport cannot be dialed and is left out.
+#[test]
+fn a_targets_transport_is_honoured() {
+    let (_, gone, invites) = dialed(
+        vec![
+            "sip:desk@198.51.100.30:5070;transport=tcp".into(),
+            "sip:unit@198.51.100.31;transport=TLS".into(),
+            "sip:spare@198.51.100.32;transport=udp".into(),
+            "sip:plain@198.51.100.33".into(),
+            "sip:odd@198.51.100.34;transport=sctp".into(),
+        ],
+        Calling::default(),
+        &[],
+    );
+    let flows: Vec<(Protocol, String)> = invites
+        .iter()
+        .map(|(_, flow)| (flow.protocol, flow.peer.to_string()))
+        .collect();
+    assert_eq!(
+        flows,
+        [
+            (Protocol::Tcp, "198.51.100.30:5070".into()),
+            (Protocol::Tls, "198.51.100.31:5061".into()),
+            (Protocol::Udp, "198.51.100.32:5060".into()),
+            (Protocol::Udp, "198.51.100.33:5060".into()),
+        ]
+    );
+    let (tcp, tls, udp) = (&invites[0].0, &invites[1].0, &invites[2].0);
+    assert!(
+        tcp.starts_with("INVITE sip:desk@198.51.100.30:5070;transport=tcp SIP/2.0"),
+        "{tcp}"
+    );
+    assert!(header(tcp, "Via").starts_with("SIP/2.0/TCP 192.0.2.1:5070;"));
+    assert!(header(tcp, "Contact").contains(";transport=tcp"));
+    assert!(
+        tls.starts_with("INVITE sip:unit@198.51.100.31:5061;transport=tls SIP/2.0"),
+        "{tls}"
+    );
+    assert!(header(tls, "Via").starts_with("SIP/2.0/TLS 192.0.2.1:5071;"));
+    assert!(
+        udp.starts_with("INVITE sip:spare@198.51.100.32:5060 SIP/2.0"),
+        "{udp}"
+    );
+    assert!(gone.borrow().is_empty());
+}
+
+/// A target's ring time: when it is up the callee is cancelled and given
+/// up as not answering. Counted from the dial, and not moved on by its
+/// provisional responses.
+#[test]
+fn a_target_that_rings_too_long_is_given_up() {
+    let ring = Options {
+        ring: ms(1_000),
+        ..Options::default()
+    };
+    let (mut h, gone, invites) = dialed(
+        vec![Target::with("sip:desk@198.51.100.30", ring)],
+        Calling::default(),
+        &[],
+    );
+    let (invite, to) = &invites[0];
+    h.advance(Duration::from_millis(400));
+    let ringing = response(invite, "180 Ringing", "b1", "");
+    h.core
+        .receive(ringing.as_bytes(), to.peer, h.now, &mut h.media);
+    h.sent();
+    h.advance(Duration::from_millis(599));
+    assert!(!h.sent().iter().any(|(text, _)| text.starts_with("CANCEL")));
+    h.advance(Duration::from_millis(1));
+    let sent = h.sent();
+    assert!(
+        sent.iter()
+            .any(|(text, flow)| text.starts_with("CANCEL") && flow.peer == to.peer),
+        "{sent:?}"
+    );
+    assert_eq!(*gone.borrow(), [(Some(1), Some(Cause::NoAnswer))]);
+}
+
+/// A target's response time: one that has said nothing by then, not even
+/// 100, is given up as unreachable, and nothing is sent it (no CANCEL
+/// before a provisional response). One that said 100 is kept.
+#[test]
+fn a_target_that_does_not_respond_in_time_is_given_up() {
+    let response_in = Options {
+        response: ms(500),
+        ..Options::default()
+    };
+    let (mut h, gone, _) = dialed(
+        vec![Target::with("sip:desk@198.51.100.30", response_in)],
+        Calling::default(),
+        &[],
+    );
+    h.advance(Duration::from_millis(499));
+    assert!(gone.borrow().is_empty());
+    h.sent();
+    h.advance(Duration::from_millis(1));
+    assert_eq!(*gone.borrow(), [(Some(1), Some(Cause::Unreachable))]);
+    assert!(!h.sent().iter().any(|(text, _)| text.starts_with("CANCEL")));
+
+    let (mut h, gone, invites) = dialed(
+        vec![Target::with("sip:desk@198.51.100.30", response_in)],
+        Calling::default(),
+        &[],
+    );
+    let (invite, to) = &invites[0];
+    h.advance(Duration::from_millis(100));
+    // A 100 carries no To tag.
+    let trying = response(invite, "100 Trying", "", "").replace(";tag=\r\n", "\r\n");
+    h.core
+        .receive(trying.as_bytes(), to.peer, h.now, &mut h.media);
+    h.advance(Duration::from_millis(5_000));
+    assert!(gone.borrow().is_empty(), "{:?}", gone.borrow());
+    assert_eq!(h.core.calls(), 1);
+}
+
+/// A target's connect time, over TCP or TLS: one whose connection has
+/// not opened by then is given up as unreachable; one whose connection
+/// is open, or that is over UDP, is kept.
+#[test]
+fn a_target_whose_connection_does_not_open_in_time_is_given_up() {
+    let connect = Options {
+        connect: ms(300),
+        ..Options::default()
+    };
+    let (mut h, gone, invites) = dialed(
+        vec![
+            Target::with("sip:a@198.51.100.30:5070;transport=tcp", connect),
+            Target::with("sip:b@198.51.100.31:5070;transport=tcp", connect),
+            Target::with("sip:c@198.51.100.32", connect),
+        ],
+        Calling::default(),
+        &["198.51.100.30:5070"],
+    );
+    h.advance(Duration::from_millis(300));
+    assert!(gone.borrow().is_empty(), "the others are still called");
+    // Each rings now: only the one given up is cancelled, as it is
+    // gone; the others go on.
+    for (at, (invite, to)) in invites.iter().enumerate() {
+        let ringing = response(invite, "180 Ringing", "b1", "");
+        match to.protocol {
+            Protocol::Udp => h
+                .core
+                .receive(ringing.as_bytes(), to.peer, h.now, &mut h.media),
+            _ => {
+                h.stream(ringing.as_bytes(), tcp(to.peer, 20 + at as u64));
+            }
+        }
+    }
+    let cancels: Vec<SocketAddr> = h
+        .sent()
+        .into_iter()
+        .filter(|(text, _)| text.starts_with("CANCEL"))
+        .map(|(_, flow)| flow.peer)
+        .collect();
+    assert_eq!(cancels, [invites[0].1.peer]);
+
+    let (mut h, gone, _) = dialed(
+        vec![Target::with(
+            "sip:a@198.51.100.30:5070;transport=tls",
+            connect,
+        )],
+        Calling::default(),
+        &["198.51.100.30:5070"],
+    );
+    h.advance(Duration::from_millis(300));
+    assert_eq!(*gone.borrow(), [(Some(1), Some(Cause::Unreachable))]);
+}
+
+/// The node's options hold for targets that have none of their own, and
+/// for its route; a target's own come first.
+#[test]
+fn the_nodes_options_hold_where_a_target_has_none() {
+    let calling = Calling {
+        options: Options {
+            ring: ms(2_000),
+            response: ms(700),
+            connect: None,
+        },
+        ..Calling::default()
+    };
+    let own = Options {
+        ring: ms(1_000),
+        ..Options::default()
+    };
+    let (mut h, gone, invites) = dialed(
+        vec![
+            Target::with("sip:a@198.51.100.30", own),
+            "sip:b@198.51.100.31".into(),
+        ],
+        calling,
+        &[],
+    );
+    for (invite, to) in &invites {
+        let ringing = response(invite, "180 Ringing", "b1", "");
+        h.core
+            .receive(ringing.as_bytes(), to.peer, h.now, &mut h.media);
+    }
+    h.sent();
+    h.advance(Duration::from_millis(1_000));
+    let cancels: Vec<SocketAddr> = h
+        .sent()
+        .into_iter()
+        .filter(|(text, _)| text.starts_with("CANCEL"))
+        .map(|(_, flow)| flow.peer)
+        .collect();
+    assert_eq!(cancels, [invites[0].1.peer], "its own ring time");
+    h.advance(Duration::from_millis(1_000));
+    assert_eq!(*gone.borrow(), [(Some(2), Some(Cause::NoAnswer))]);
+
+    // The node's route, as dialed, with the node's response time; a
+    // module's options for it come first.
+    let (mut h, gone, _) = dialed(vec![Target::route(Options::default())], calling, &[]);
+    h.advance(Duration::from_millis(700));
+    assert_eq!(*gone.borrow(), [(Some(1), Some(Cause::Unreachable))]);
+    let (mut h, gone, invites) = dialed(vec![Target::route(own)], Calling::default(), &[]);
+    assert_eq!(invites[0].1.peer, callee());
+    h.advance(Duration::from_millis(1_000));
+    assert_eq!(*gone.borrow(), [(Some(1), Some(Cause::NoAnswer))]);
+}
+
+/// The most targets of one call at once is the node's to set: a list
+/// longer than that is not called at all, and the modules are told no
+/// callee could be dialed.
+#[test]
+fn a_list_longer_than_the_node_takes_is_not_called() {
+    let calling = Calling {
+        most_targets: 2,
+        ..Calling::default()
+    };
+    let three: Vec<Target> = [
+        "sip:a@198.51.100.30",
+        "sip:b@198.51.100.31",
+        "sip:c@198.51.100.32",
+    ]
+    .into_iter()
+    .map(Target::from)
+    .collect();
+    let (_, gone, invites) = dialed(three.clone(), calling, &[]);
+    assert!(invites.is_empty());
+    assert_eq!(*gone.borrow(), [(None, Some(Cause::Unreachable))]);
+    let (_, gone, invites) = dialed(three[..2].to_vec(), calling, &[]);
+    assert_eq!(invites.len(), 2);
+    assert!(gone.borrow().is_empty());
+    // 8 by default.
+    assert_eq!(Calling::default().most_targets, 8);
 }

@@ -251,6 +251,7 @@ impl Harness {
                 core: 0,
                 signals,
                 admission,
+                calling: Default::default(),
             },
             Capture::default(),
             now,

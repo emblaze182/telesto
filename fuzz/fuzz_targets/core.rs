@@ -89,6 +89,7 @@ fuzz_target!(|data: &[u8]| {
         core: 0,
         signals: Default::default(),
         admission: Default::default(),
+        calling: Default::default(),
     };
     let mut core = Core::new(config, Discard, now);
     // The same tags and branches every run, so a finding repeats.

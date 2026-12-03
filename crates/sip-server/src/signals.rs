@@ -1087,7 +1087,7 @@ impl<T: Transport> Core<T> {
                     }
                 }
                 Action::RouteCall(call) => self.release_hold(call, media),
-                Action::Dial { call, targets } => self.dial_on(call, &targets, media),
+                Action::Dial { call, targets } => self.dial_on(call, targets, media),
                 Action::EndCall(call, cause) => {
                     if self.calls.get(&call).is_some_and(|slot| !slot.done) {
                         self.end_call(call, cause_by_module(cause), media);
