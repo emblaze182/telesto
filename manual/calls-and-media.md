@@ -27,6 +27,7 @@ as they are.
 | 400 | A malformed request, or a dialled user the outgoing INVITE cannot carry as it is |
 | 406 | The caller does not accept SDP |
 | 415 | A body that is not SDP |
+| 416 | A scheme other than `sip:`, `sips:` or `tel:`, or a `sips:` URI that did not come over TLS. Such a request would rather fail than go on without TLS, and the caller may not try it again as `sip:` |
 | 422 | A session interval below the server's minimum |
 | 480 | The callee did not answer within `--timer-c` |
 | 482 | The request reached the server twice by different paths (a loop) |

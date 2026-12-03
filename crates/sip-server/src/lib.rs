@@ -446,11 +446,13 @@ enum Limit {
 }
 
 /// A target that can be dialed: the user for its INVITE, or the
-/// caller's where `None`, where it goes, and what it may take.
+/// caller's where `None`, where it goes, and what it may take; `sips`
+/// where it is a `sips:` URI.
 struct Reached {
     user: Option<Box<[u8]>>,
     flow: Flow,
     options: signal::Options,
+    sips: bool,
 }
 
 /// How long a module may hold a new call while it decides where the
@@ -543,6 +545,10 @@ struct SipLeg {
     /// For a callee dialed at a module's word: the user of its target,
     /// in place of the one the caller dialed.
     user: Option<Box<[u8]>>,
+    /// Our Contact toward this leg is a `sips:` URI: the caller's INVITE
+    /// asked for it (RFC 3261 12.1.1), or the callee's target is `sips:`
+    /// (8.1.1.8).
+    sips: bool,
 }
 
 /// One fork of a callee's INVITE, before the answer: a phone behind a
@@ -676,9 +682,11 @@ pub struct Core<T: Transport> {
     /// last counted.
     error_budget: f64,
     error_budget_at: Instant,
-    /// Our `host:port` and Contact URI toward IPv4 and IPv6 peers, over
-    /// UDP, TCP and TLS, built once rather than for every message.
-    ours: [[(Rc<str>, Rc<str>); 3]; 2],
+    /// Our `host:port` and Contact toward IPv4 and IPv6 peers, over UDP,
+    /// TCP and TLS, and over TLS as a `sips:` URI, built once rather than
+    /// for every message. The Contact is in angle brackets, so that its
+    /// parameters are the URI's (RFC 3261 20.10).
+    ours: [[(Rc<str>, Rc<str>); 4]; 2],
     /// With other cores beside it: how to find a message's owner, and the
     /// messages handed on to others since `forwarded` was last drained.
     steering: Option<Steering>,
@@ -709,14 +717,26 @@ impl<T: Transport> Core<T> {
             .or(config.advertise_v4)
             .or(config.advertise_v6)
             .unwrap_or(IpAddr::from([127, 0, 0, 1]));
-            [Protocol::Udp, Protocol::Tcp, Protocol::Tls].map(|protocol| {
+            [
+                (Protocol::Udp, false),
+                (Protocol::Tcp, false),
+                (Protocol::Tls, false),
+                (Protocol::Tls, true),
+            ]
+            .map(|(protocol, sips)| {
                 let port = match protocol {
                     Protocol::Udp => config.port,
                     Protocol::Tcp => config.tcp_port,
                     Protocol::Tls => config.tls_port,
                 };
                 let host = display_address(SocketAddr::new(ip, port));
-                let contact = format!("sip:telesto@{host}{}", protocol.uri_parameter());
+                // A `sips:` URI says TLS itself, with no transport
+                // (RFC 5630 5.1.1).
+                let contact = if sips {
+                    format!("<sips:telesto@{host}>")
+                } else {
+                    format!("<sip:telesto@{host}{}>", protocol.uri_parameter())
+                };
                 (Rc::from(host), Rc::from(contact))
             })
         });
@@ -1349,7 +1369,11 @@ impl<T: Transport> Core<T> {
         // never refused for these.
         if handles(method) && method != b"CANCEL" {
             let new_call = method == b"INVITE" && message.to_tag.is_none();
-            if message.to_tag.is_none() && !usable_scheme(uri) {
+            // A `sips:` URI that came without TLS would rather fail than go
+            // on so (RFC 5630 4), and may not be tried again as `sip:`
+            // (5.1.1).
+            let unsafe_sips = has_scheme(uri, b"sips") && from.protocol != Protocol::Tls;
+            if message.to_tag.is_none() && (!usable_scheme(uri) || unsafe_sips) {
                 if new_call {
                     self.call_refused(message, 416, media);
                 }
@@ -1462,14 +1486,28 @@ impl<T: Transport> Core<T> {
         let late = message.body.is_empty();
         let offer = (!late).then(|| sip.read_offer(message.body).unwrap_or_default());
         let tag = self.idents.token();
+        // Our Contact is `sips:` where the Request-URI is, or the top
+        // Record-Route, or with none the caller's Contact (RFC 3261
+        // 12.1.1). The dialog is secure where the Request-URI is `sips:`
+        // and came over TLS, as any that is taken did (`new_request`).
+        let sips_uri = matches!(
+            message.start_line,
+            StartLine::Request { uri, .. } if has_scheme(uri, b"sips")
+        );
+        let first = |id| message.header_values(id).next().and_then(uri_of);
+        let sips = sips_uri
+            || match first(HeaderId::RecordRoute) {
+                Some(route) => has_scheme(route, b"sips"),
+                None => first(HeaderId::Contact).is_some_and(|uri| has_scheme(uri, b"sips")),
+            };
         // The UAS dialog starts now, so later responses need no parsing.
-        let contact = self.contact(from);
+        let contact = self.contact(from, sips);
         let dialog = match self.dialogs.uas_create(
             message,
             tag.as_bytes(),
             contact.as_bytes(),
             target_flow(message, from),
-            false,
+            sips_uri && from.protocol == Protocol::Tls,
         ) {
             Ok(dialog) => dialog,
             Err(sip_dialog::CreateError::SessionTooSmall(min_se)) => {
@@ -1508,6 +1546,7 @@ impl<T: Transport> Core<T> {
         let leg = call.add_leg(Role::Caller);
         call.set_family(leg, Family::of(from.peer.ip()));
         let mut sip_leg = SipLeg::new(sip, from, tag, Box::default(), Some(id));
+        sip_leg.sips = sips;
         sip_leg.late = late;
         sip_leg.dialog = Some(dialog);
         sip_leg.head = head.headers().into();
@@ -1676,10 +1715,12 @@ impl<T: Transport> Core<T> {
                     Some(sdp) => (200, &b"OK"[..], sdp.as_bytes()),
                     None => (488, &b"Not Acceptable Here"[..], &b""[..]),
                 };
-                let contact = self.contact(self.dialogs.flow(dialog).unwrap_or(self.route()));
+                // Ours as the dialog has it: `sips:` where it began so
+                // (RFC 5630 5.1.2).
+                let contact = self.dialogs.contact(dialog).unwrap_or_default().to_vec();
                 let mut writer = self.response_to(message, code, reason, None);
                 if code == 200 {
-                    writer.header_parts("Contact", &[b"<", contact.as_bytes(), b">"]);
+                    writer.header("Contact", &contact);
                     let kind = if method == b"INVITE" {
                         sip_dialog::Refresh::Invite
                     } else {
@@ -1825,7 +1866,7 @@ impl<T: Transport> Core<T> {
                 // The dialog layer acknowledges a 2xx, waits after 491, retries
                 // after 422, and ends the dialog on 408 or 481.
                 let mut actions = std::mem::take(&mut self.dialog_actions);
-                let contact = self.contact(from);
+                let contact = self.contact(from, false);
                 let outcome = self.dialogs.receive_response(
                     message,
                     contact.as_bytes(),
@@ -1866,10 +1907,17 @@ impl<T: Transport> Core<T> {
             return;
         }
         let mut actions = std::mem::take(&mut self.dialog_actions);
-        let contact = self.contact(from);
+        // A `sips:` target's dialog is secure: our INVITE went over TLS
+        // with a `sips:` Request-URI (RFC 3261 12.1.2).
+        let sips = self
+            .calls
+            .get(&key)
+            .and_then(|slot| slot.legs.get(leg))
+            .is_some_and(|sip| sip.sips);
+        let contact = self.contact(from, sips);
         let outcome =
             self.dialogs
-                .receive_response(message, contact.as_bytes(), from, false, &mut actions);
+                .receive_response(message, contact.as_bytes(), from, sips, &mut actions);
         // One fork too many of this INVITE (SR-10): dropped.
         if outcome == DialogResponse::TooManyForks {
             self.dialog_done(&mut actions, media);
@@ -2076,7 +2124,7 @@ impl<T: Transport> Core<T> {
             return;
         }
         let mut actions = std::mem::take(&mut self.dialog_actions);
-        let contact = self.contact(from);
+        let contact = self.contact(from, false);
         let outcome =
             self.dialogs
                 .receive_response(message, contact.as_bytes(), from, false, &mut actions);
@@ -2232,11 +2280,11 @@ impl<T: Transport> Core<T> {
                 .into_iter()
                 .filter_map(|target| {
                     let options = target.options.or(calling.options);
-                    let (user, flow) = match &target.uri {
-                        None => (None, self.route()),
+                    let (user, flow, sips) = match &target.uri {
+                        None => (None, self.route(), false),
                         Some(uri) => {
-                            let (user, flow) = target_of(uri.as_bytes())?;
-                            (Some(user), flow)
+                            let (user, flow, sips) = target_of(uri.as_bytes())?;
+                            (Some(user), flow, sips)
                         }
                     };
                     self.advertise(Family::of(flow.peer.ip()))?;
@@ -2244,6 +2292,7 @@ impl<T: Transport> Core<T> {
                         user,
                         flow,
                         options,
+                        sips,
                     })
                 })
                 .collect()
@@ -2298,6 +2347,7 @@ impl<T: Transport> Core<T> {
             None,
         );
         leg.user = target.user;
+        leg.sips = target.sips;
         slot.legs.push(leg);
         slot.failed = None;
         let options = target.options;
@@ -2397,6 +2447,7 @@ impl<T: Transport> Core<T> {
                             user: None,
                             flow: route,
                             options: self.config.calling.options,
+                            sips: false,
                         };
                         self.add_callee(key, target, media, &mut out);
                     }
@@ -2602,8 +2653,8 @@ impl<T: Transport> Core<T> {
             return;
         };
         let mut writer = Writer::response_with(code, reason, &sip.head);
-        let contact = self.contact(peer);
-        writer.header_parts("Contact", &[b"<", contact.as_bytes(), b">"]);
+        let contact = self.contact(peer, sip.sips);
+        writer.header("Contact", contact.as_bytes());
         if (200..300).contains(&code) {
             if let Some(dialog) = dialog {
                 self.dialogs
@@ -2689,6 +2740,7 @@ impl<T: Transport> Core<T> {
             return;
         };
         let target = slot.legs[leg].peer;
+        let sips = slot.legs[leg].sips;
         let tag = slot.legs[leg].tag.clone();
         let user = slot.legs[leg]
             .user
@@ -2697,16 +2749,23 @@ impl<T: Transport> Core<T> {
         let from_uri = slot.dial.from.clone();
         let max_forwards = slot.dial.max_forwards;
         let host = self.host_port(target);
-        let mut uri = b"sip:".to_vec();
+        // A `sips:` URI says TLS itself, with no transport (RFC 5630 5.1.1).
+        let mut uri = if sips {
+            b"sips:".to_vec()
+        } else {
+            b"sip:".to_vec()
+        };
         if !user.is_empty() {
             uri.extend_from_slice(&user);
             uri.push(b'@');
         }
         uri.extend_from_slice(display_address(target.peer).as_bytes());
-        uri.extend_from_slice(target.protocol.uri_parameter().as_bytes());
+        if !sips {
+            uri.extend_from_slice(target.protocol.uri_parameter().as_bytes());
+        }
         let branch = self.idents.branch();
         let call_id = self.idents.token();
-        let contact = self.contact(target);
+        let contact = self.contact(target, sips);
         let via = format!(
             "SIP/2.0/{} {host};branch={branch};rport",
             target.protocol.via()
@@ -2718,7 +2777,7 @@ impl<T: Transport> Core<T> {
         writer.header_parts("To", &[b"<", &uri, b">"]);
         writer.header("Call-ID", call_id.as_bytes());
         writer.header("CSeq", b"1 INVITE");
-        writer.header_parts("Contact", &[b"<", contact.as_bytes(), b">"]);
+        writer.header("Contact", contact.as_bytes());
         self.dialogs.write_session_offer(&mut writer, None);
         if !sdp.is_empty() {
             // Not with a late offer: a reliable 18x could then carry an
@@ -3426,21 +3485,23 @@ impl<T: Transport> Core<T> {
     /// Our address and port toward `peer`, in its family and over its
     /// protocol.
     fn host_port(&self, peer: Flow) -> Rc<str> {
-        self.ours(peer).0.clone()
+        self.ours(peer, false).0.clone()
     }
 
-    /// Our Contact URI toward `peer`.
-    fn contact(&self, peer: Flow) -> Rc<str> {
-        self.ours(peer).1.clone()
+    /// Our Contact toward `peer`, in angle brackets: a `sips:` URI where
+    /// `sips`, which is over TLS whatever `peer`'s protocol.
+    fn contact(&self, peer: Flow, sips: bool) -> Rc<str> {
+        self.ours(peer, sips).1.clone()
     }
 
-    fn ours(&self, peer: Flow) -> &(Rc<str>, Rc<str>) {
-        let protocol = match peer.protocol {
-            Protocol::Udp => 0,
-            Protocol::Tcp => 1,
-            Protocol::Tls => 2,
+    fn ours(&self, peer: Flow, sips: bool) -> &(Rc<str>, Rc<str>) {
+        let entry = match (peer.protocol, sips) {
+            (_, true) => 3,
+            (Protocol::Udp, false) => 0,
+            (Protocol::Tcp, false) => 1,
+            (Protocol::Tls, false) => 2,
         };
-        &self.ours[usize::from(Family::of(peer.peer.ip()) == Family::V6)][protocol]
+        &self.ours[usize::from(Family::of(peer.peer.ip()) == Family::V6)][entry]
     }
 
     /// Where new calls go: the route, over its protocol, on no connection
@@ -3504,6 +3565,7 @@ impl SipLeg {
             forks: Vec::new(),
             no_answer_at: None,
             user: None,
+            sips: false,
         }
     }
 }
@@ -3672,16 +3734,21 @@ fn leading_number(value: &[u8]) -> Option<u32> {
     std::str::from_utf8(&value[..end]).ok()?.trim().parse().ok()
 }
 
-/// The user part of a SIP URI, or nothing.
 /// The user and the address of a target a module gives, `sip:user@host`
-/// or `sip:host` with an address for its host and a port or 5060; `None`
-/// for one that is not so.
-fn target_of(target: &[u8]) -> Option<(Box<[u8]>, Flow)> {
+/// or `sip:host` with an address for its host and a port or its
+/// transport's, and whether it is `sips:`; `None` for one that is not
+/// so. A `sips:` target goes over TLS, its transport TCP or none (RFC
+/// 3261 26.2.2); `tls` is read as TLS too, though it is no longer to be
+/// used (RFC 5630 3.1.4).
+fn target_of(target: &[u8]) -> Option<(Box<[u8]>, Flow, bool)> {
     let user = user_of(target);
     if !plain_user(user) {
         return None;
     }
-    let rest = target.strip_prefix(b"sip:")?;
+    let (rest, sips) = match target.strip_prefix(b"sips:") {
+        Some(rest) => (rest, true),
+        None => (target.strip_prefix(b"sip:")?, false),
+    };
     let host = match rest.iter().position(|&byte| byte == b'@') {
         Some(at) => &rest[at + 1..],
         None => rest,
@@ -3690,15 +3757,16 @@ fn target_of(target: &[u8]) -> Option<(Box<[u8]>, Flow)> {
     let host = host.split(['?', '>']).next().unwrap_or(host);
     let mut parts = host.split(';');
     let host = parts.next().unwrap_or(host);
-    // Its transport parameter, UDP where it has none (RFC 3263 4.1).
-    let mut protocol = Protocol::Udp;
+    // Its transport parameter, UDP where it has none (RFC 3263 4.1);
+    // for `sips:`, TLS.
+    let mut protocol = if sips { Protocol::Tls } else { Protocol::Udp };
     for parameter in parts {
         let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
         if name.trim().eq_ignore_ascii_case("transport") {
-            protocol = match value.trim().to_ascii_lowercase().as_str() {
-                "udp" => Protocol::Udp,
-                "tcp" => Protocol::Tcp,
-                "tls" => Protocol::Tls,
+            protocol = match (value.trim().to_ascii_lowercase().as_str(), sips) {
+                ("udp", false) => Protocol::Udp,
+                ("tcp", false) => Protocol::Tcp,
+                ("tls", _) | ("tcp", true) => Protocol::Tls,
                 _ => return None,
             };
         }
@@ -3718,9 +3786,11 @@ fn target_of(target: &[u8]) -> Option<(Box<[u8]>, Flow)> {
             peer,
             connection: 0,
         },
+        sips,
     ))
 }
 
+/// The user part of a SIP URI, or nothing.
 fn user_of(uri: &[u8]) -> &[u8] {
     let rest = uri
         .strip_prefix(b"sips:")
@@ -4281,10 +4351,16 @@ fn handles(method: &[u8]) -> bool {
 /// A Request-URI we can take: SIP, SIPS or a telephone number (RFC 3261
 /// 8.2.2.1; RFC 4475 3.3.2 and 3.3.3).
 fn usable_scheme(uri: &[u8]) -> bool {
-    let scheme = uri.split(|&byte| byte == b':').next().unwrap_or_default();
     [&b"sip"[..], b"sips", b"tel"]
         .iter()
-        .any(|known| scheme.eq_ignore_ascii_case(known))
+        .any(|known| has_scheme(uri, known))
+}
+
+/// Whether `uri`'s scheme is `scheme`, in any case.
+fn has_scheme(uri: &[u8], scheme: &[u8]) -> bool {
+    uri.len() > scheme.len()
+        && uri[scheme.len()] == b':'
+        && uri[..scheme.len()].eq_ignore_ascii_case(scheme)
 }
 
 /// The option tags in Require that we do not support, for Unsupported:

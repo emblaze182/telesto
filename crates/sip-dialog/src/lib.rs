@@ -367,6 +367,12 @@ impl<F: Copy> Dialogs<F> {
         Some(self.get(id)?.secure)
     }
 
+    /// Our Contact in the dialog, as it was created with: what our target
+    /// refresh requests and our 2xx to the peer's carry.
+    pub fn contact(&self, id: DialogId) -> Option<&[u8]> {
+        Some(&self.get(id)?.contact)
+    }
+
     /// Where messages for the dialog go: an address, or a flow token.
     pub fn flow(&self, id: DialogId) -> Option<F> {
         Some(self.get(id)?.flow)

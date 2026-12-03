@@ -21,6 +21,7 @@ fn signal(kind: Kind) -> Signal<'static> {
         cause: None,
         from: b"tones",
         to: b"",
+        secure: false,
         content_type: b"",
         body: b"heard 4 7 1",
         wire_id: b"",

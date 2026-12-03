@@ -21,6 +21,7 @@
 //! | In a call's script | Does |
 //! |---|---|
 //! | `call.id`, `call.from`, `call.to` | The call's number and its parties, each with `uri`, `user` and `host` |
+//! | `call.secure` | The call came to a `sips:` URI over TLS |
 //! | `call.caller` | The caller's leg |
 //! | `call:dial(target, ms)` | For a new call: sends it on, as dialed with `call.to` or nothing, or to `"sip:user@address"`, or to a list of them called at once; waits for the answer and gives the leg of the callee that answered first. When none comes, `nil` and why, and the script goes on with the call; with a time, `nil, "timeout"` when it is up, and the callees are given up |
 //! | `call:dial(target, options)` | The same with options for calling in place of the time, for every target: `{ ring = ms, response = ms, connect = ms }`. A target in a table with its URI first has its own, which come first: `{ "sip:...;transport=tls", ring = ms }`. Each gives one callee up when its time is up. A list longer than the node takes, or an option that cannot be, is an error of the script |
@@ -403,8 +404,8 @@ function Leg:tool(name, options)
   return tool
 end
 
-return function(id, from, to)
-  local call = setmetatable({ id = id, from = party(from), to = party(to), vars = {}, legs = {} }, Call)
+return function(id, from, to, secure)
+  local call = setmetatable({ id = id, from = party(from), to = party(to), secure = secure, vars = {}, legs = {} }, Call)
   call.caller = leg_of(call, 0)
   return call
 end
@@ -817,6 +818,7 @@ impl Script {
             call as i64,
             self.lua.create_string(signal.from)?,
             self.lua.create_string(signal.to)?,
+            signal.secure,
         ))?;
         let thread = self.lua.create_thread(on_call.clone())?;
         // A coroutine has its own hook: the limit on steps holds in a

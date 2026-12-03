@@ -225,6 +225,9 @@ pub struct Signal<'a> {
     /// `Kind::CallAnswered` and `Kind::CallEnded`.
     pub from: &'a [u8],
     pub to: &'a [u8],
+    /// The call came securely, as SIP says it (a `sips:` URI over TLS,
+    /// RFC 3261 12.1.1): `Kind::CallStarted` only.
+    pub secure: bool,
     /// The type of `body`, such as `application/json`; empty with no body.
     pub content_type: &'a [u8],
     pub body: &'a [u8],

@@ -216,6 +216,7 @@ impl<T: Transport> Core<T> {
                 .header(HeaderId::To)
                 .and_then(|to| uri_of(to.value))
                 .unwrap_or_default(),
+            secure: false,
             content_type: message
                 .header_named(b"Content-Type")
                 .map_or(&[][..], |header| header.value),
@@ -363,6 +364,7 @@ impl<T: Transport> Core<T> {
             cause: None,
             from: b"",
             to: b"",
+            secure: false,
             content_type: b"",
             body: b"",
             wire_id: b"",
@@ -406,6 +408,7 @@ impl<T: Transport> Core<T> {
             cause: None,
             from: b"",
             to: b"",
+            secure: false,
             content_type: b"",
             body: b"",
             wire_id: b"",
@@ -478,7 +481,7 @@ impl<T: Transport> Core<T> {
         key: u64,
         leg: Option<LegId>,
         cause: Option<signal::Cause>,
-        (from, to): (&[u8], &[u8]),
+        (from, to, secure): (&[u8], &[u8], bool),
         (wire_id, code): (&[u8], Option<u16>),
         media: &mut M,
     ) {
@@ -501,6 +504,7 @@ impl<T: Transport> Core<T> {
             cause,
             from,
             to,
+            secure,
             content_type: b"",
             body: b"",
             wire_id,
@@ -530,7 +534,14 @@ impl<T: Transport> Core<T> {
                 .and_then(|header| uri_of(header.value))
                 .unwrap_or_default()
         };
-        let parties = (uri(HeaderId::From), uri(HeaderId::To));
+        // Secure as its dialog is (RFC 3261 12.1.1).
+        let secure = self
+            .calls
+            .get(&key)
+            .and_then(|slot| slot.legs.get(leg)?.dialog)
+            .and_then(|dialog| self.dialogs.secure(dialog))
+            .unwrap_or(false);
+        let parties = (uri(HeaderId::From), uri(HeaderId::To), secure);
         let wire = (message.call_id, None);
         self.call_signal(
             Kind::CallStarted,
@@ -567,7 +578,15 @@ impl<T: Transport> Core<T> {
             call_id[..length].copy_from_slice(&id[..length]);
         }
         let wire = (&call_id[..length], None);
-        self.call_signal(Kind::CallAnswered, key, leg, None, (b"", b""), wire, media);
+        self.call_signal(
+            Kind::CallAnswered,
+            key,
+            leg,
+            None,
+            (b"", b"", false),
+            wire,
+            media,
+        );
     }
 
     /// A call the node answered was passed on, and the callee answered.
@@ -593,7 +612,7 @@ impl<T: Transport> Core<T> {
             key,
             Some(leg),
             None,
-            (b"", b""),
+            (b"", b"", false),
             wire,
             media,
         );
@@ -628,6 +647,7 @@ impl<T: Transport> Core<T> {
             cause: None,
             from: b"",
             to: b"",
+            secure: false,
             content_type: b"",
             body: if early { b"media" } else { b"ringing" },
             wire_id: b"",
@@ -658,7 +678,7 @@ impl<T: Transport> Core<T> {
             key,
             leg,
             cause,
-            (b"", b""),
+            (b"", b"", false),
             (b"", None),
             media,
         );
@@ -699,6 +719,7 @@ impl<T: Transport> Core<T> {
             cause: Some(cause),
             from: uri(HeaderId::From),
             to: uri(HeaderId::To),
+            secure: false,
             content_type: b"",
             body: b"",
             wire_id: message.call_id,
@@ -745,7 +766,7 @@ impl<T: Transport> Core<T> {
             key,
             ended_by,
             cause,
-            (b"", b""),
+            (b"", b"", false),
             wire,
             media,
         );
@@ -993,6 +1014,7 @@ impl<T: Transport> Core<T> {
                         cause: None,
                         from: from.as_bytes(),
                         to: b"",
+                        secure: false,
                         content_type: b"",
                         body: &body,
                         wire_id: b"",

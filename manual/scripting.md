@@ -144,6 +144,7 @@ The value appears in the call's record under `vars`.
 |---|---|
 | `call.id` | The call's number on this core |
 | `call.from`, `call.to` | The parties, each with `uri`, `user` and `host` |
+| `call.secure` | Whether the call came to a `sips:` URI over TLS. Whether it may go on to a `sip:` target is the script's to say |
 | `call.caller` | The caller's leg |
 | `call:alive()` | Whether the call is still there |
 | `call:sleep(ms)` | Waits |
@@ -190,11 +191,25 @@ as one with no address for its host, is left out of a list.
 A target goes over UDP unless it says otherwise: `;transport=tcp` and
 `;transport=tls` call it over TCP and TLS, to port 5060 and 5061 where
 it names none. TLS needs the node's certificates (see
-[Options](options.md)). A target with another transport, or a `sips:`
-URI, cannot be dialled yet.
+[Options](options.md)). A target with another transport cannot be
+dialled.
 
 ```lua
 call:dial({ "sip:desk@192.0.2.30;transport=tcp", "sip:unit@192.0.2.31:5071;transport=tls" })
+```
+
+A `sips:` target always goes over TLS, to port 5061 where it names
+none; `;transport=tcp` means the same. The INVITE keeps `sips:`, and
+telesto's Contact in that call is a `sips:` URI. A `sips:` target with
+`;transport=udp` cannot be dialled, as UDP is no transport for SIPS.
+
+```lua
+-- A call that came securely goes on securely.
+if call.secure then
+  call:dial("sips:desk@192.0.2.30")
+else
+  call:dial("sip:desk@192.0.2.30")
+end
 ```
 
 ### Options for calling

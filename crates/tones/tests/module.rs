@@ -15,6 +15,7 @@ fn signal<'a>(kind: Kind, call: Option<u64>, leg: Option<usize>, body: &'a [u8])
         cause: None,
         from: b"",
         to: b"",
+        secure: false,
         content_type: b"",
         body: if kind == Kind::Word { body } else { b"" },
         wire_id: b"",

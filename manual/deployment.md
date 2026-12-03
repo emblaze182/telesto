@@ -127,6 +127,11 @@ telesto --route tls:192.0.2.50:5061 --route-name sip.example.net \
 Without `--tcp` and `--tls`, telesto takes no connections, but it still
 opens them toward a route over TCP or TLS.
 
+A call to a `sips:` URI is taken only over TLS; over UDP or TCP it gets
+416. telesto answers it with a `sips:` Contact, and a script sees it as
+`call.secure`. A script dials a `sips:` target over TLS (see
+[Scripting](scripting.md)).
+
 Media is protected by SRTP when the caller offers it, with the keys in
 the SDP. Those keys are only as safe as the signalling that carries
 them, so use TLS for signalling wherever SRTP matters.

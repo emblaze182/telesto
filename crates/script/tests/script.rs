@@ -17,6 +17,7 @@ fn signal(kind: Kind) -> Signal<'static> {
         cause: None,
         from: b"",
         to: b"",
+        secure: false,
         content_type: b"",
         body: b"",
         wire_id: b"",
@@ -628,6 +629,30 @@ fn a_call_has_its_parties_and_a_script_cannot_wait_outside_a_call() {
     assert_eq!(
         *c.lines.borrow(),
         ["42 17 192.0.2.7 sip:4200@node", "nil", "true"]
+    );
+}
+
+/// `call.secure`: the call came to a `sips:` URI over TLS.
+#[test]
+fn a_call_says_whether_it_came_securely() {
+    let mut c = Calling::new(
+        r#"
+        function on_call(call)
+          log(call.to.uri .. " " .. tostring(call.secure))
+        end
+        "#,
+    );
+    c.start(b"sip:4200@node");
+    c.signal(&Signal {
+        from: b"sip:17@192.0.2.7",
+        to: b"sips:4200@node",
+        leg: Some(0),
+        secure: true,
+        ..signal(Kind::CallStarted)
+    });
+    assert_eq!(
+        *c.lines.borrow(),
+        ["sip:4200@node false", "sips:4200@node true"]
     );
 }
 

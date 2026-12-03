@@ -779,6 +779,285 @@ fn a_targets_transport_is_honoured() {
     assert!(gone.borrow().is_empty());
 }
 
+/// A `sips:` target goes over TLS, to 5061 where no port is given, and
+/// `;transport=tcp` says the same (RFC 3261 26.2.2); our INVITE keeps
+/// `sips:` and gives a `sips:` Contact, with no transport (RFC 3261
+/// 8.1.1.8, RFC 5630 5.1.1). UDP is no transport for SIPS: such a
+/// target cannot be dialed. In the dialog it makes, our Contact stays
+/// `sips:` (12.2.1.1).
+#[test]
+fn a_sips_target_goes_over_tls_and_says_sips() {
+    let (mut h, gone, invites) = dialed(
+        vec![
+            "sips:unit@198.51.100.31".into(),
+            "sips:desk@198.51.100.30:5070;transport=tcp".into(),
+            "sips:old@198.51.100.32;transport=tls".into(),
+            "sips:spare@198.51.100.33;transport=udp".into(),
+        ],
+        Calling::default(),
+        &[],
+    );
+    let flows: Vec<(Protocol, String)> = invites
+        .iter()
+        .map(|(_, flow)| (flow.protocol, flow.peer.to_string()))
+        .collect();
+    assert_eq!(
+        flows,
+        [
+            (Protocol::Tls, "198.51.100.31:5061".into()),
+            (Protocol::Tls, "198.51.100.30:5070".into()),
+            (Protocol::Tls, "198.51.100.32:5061".into()),
+        ]
+    );
+    for ((invite, _), uri) in invites.iter().zip([
+        "sips:unit@198.51.100.31:5061",
+        "sips:desk@198.51.100.30:5070",
+        "sips:old@198.51.100.32:5061",
+    ]) {
+        assert!(
+            invite.starts_with(&format!("INVITE {uri} SIP/2.0\r\n")),
+            "{invite}"
+        );
+        assert_eq!(header(invite, "To"), format!("<{uri}>"));
+        assert!(header(invite, "Via").starts_with("SIP/2.0/TLS 192.0.2.1:5071;"));
+        assert_eq!(header(invite, "Contact"), "<sips:telesto@192.0.2.1:5071>");
+    }
+    assert!(gone.borrow().is_empty());
+
+    // The first answers; in its dialog, our answer to its re-INVITE gives
+    // the same Contact.
+    let (invite, to) = &invites[0];
+    let flow = Flow {
+        protocol: Protocol::Tls,
+        peer: to.peer,
+        connection: 21,
+    };
+    h.stream(response(invite, "200 OK", "b1", SDP).as_bytes(), flow);
+    h.sent();
+    let reinvite = format!(
+        "INVITE sips:telesto@192.0.2.1:5071 SIP/2.0\r\nVia: SIP/2.0/TLS {};branch=z9hG4bKre\r\n\
+Max-Forwards: 70\r\nFrom: {};tag=b1\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: 7 INVITE\r\n\
+Contact: <sips:unit@198.51.100.31:5061>\r\nContent-Type: application/sdp\r\n\
+Content-Length: {}\r\n\r\n{SDP}",
+        to.peer,
+        header(invite, "To"),
+        header(invite, "From"),
+        header(invite, "Call-ID"),
+        SDP.len()
+    );
+    h.stream(reinvite.as_bytes(), flow);
+    let sent = h.sent();
+    let (ok, _) = sent
+        .iter()
+        .find(|(text, to)| text.starts_with("SIP/2.0 200") && *to == flow)
+        .expect("our 200 to the re-INVITE");
+    assert_eq!(header(ok, "Contact"), "<sips:telesto@192.0.2.1:5071>");
+}
+
+/// A module that notes, for each call that starts, whether it came
+/// securely (`Signal::secure`).
+struct Notes(Rc<RefCell<Vec<bool>>>);
+
+impl Module for Notes {
+    fn kinds(&self) -> &[Kind] {
+        &[Kind::CallStarted]
+    }
+
+    fn signal(&mut self, signal: &Signal<'_>, _: &mut Actions) -> Verdict {
+        self.0.borrow_mut().push(signal.secure);
+        Verdict::NotMine
+    }
+}
+
+/// The caller's ACK for our 200 to its INVITE, over `via`.
+fn caller_ack(our_ok: &str, via: &str) -> String {
+    format!(
+        "ACK sip:telesto@192.0.2.1 SIP/2.0\r\nVia: SIP/2.0/{via} {CALLER};branch=z9hG4bKack\r\n\
+Max-Forwards: 70\r\nFrom: <sip:alice@192.0.2.10>;tag=a1\r\nTo: {}\r\nCall-ID: c1@test\r\n\
+CSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n",
+        header(our_ok, "To")
+    )
+}
+
+/// The caller's INVITE with another Request-URI, Via and Contact.
+fn invite_with(uri: &str, via: &str, contact: &str) -> String {
+    invite(via)
+        .replacen("INVITE sip:4100@192.0.2.1 ", &format!("INVITE {uri} "), 1)
+        .replacen(
+            &format!("Contact: <sip:alice@{CALLER};transport=tcp>"),
+            &format!("Contact: <{contact}>"),
+            1,
+        )
+}
+
+/// A call to a `sips:` URI over TLS: our responses to it give a `sips:`
+/// Contact (RFC 3261 12.1.1), as do our requests in its dialog, a
+/// session refresh among them (12.2.1.1); it is secure, and the modules
+/// are told. A `sip:` URI with a `sips:` Contact gets a `sips:` Contact
+/// too, but is not secure.
+#[test]
+fn a_sips_call_is_answered_with_a_sips_contact_and_is_secure() {
+    for (uri, contact, secure) in [
+        ("sips:4100@192.0.2.1", "sips:alice@192.0.2.10:40001", true),
+        ("sip:4100@192.0.2.1", "sips:alice@192.0.2.10:40001", false),
+    ] {
+        let notes = Rc::new(RefCell::new(Vec::new()));
+        let mut h = Harness::with_modules(
+            Protocol::Udp,
+            Some(sip_server::SessionTimers {
+                interval: 120,
+                min_se: 90,
+            }),
+            Calling::default(),
+            vec![Box::new(Notes(notes.clone()))],
+        );
+        let from = Flow {
+            protocol: Protocol::Tls,
+            peer: caller(),
+            connection: 20,
+        };
+        h.stream(invite_with(uri, "TLS", contact).as_bytes(), from);
+        assert_eq!(*notes.borrow(), [secure]);
+        let sent = h.sent();
+        let (ours, _) = sent
+            .iter()
+            .find(|(text, _)| text.starts_with("INVITE "))
+            .expect("our INVITE");
+        // The callee's leg is its own: the route, over UDP.
+        assert_eq!(header(ours, "Contact"), "<sip:telesto@192.0.2.1:5060>");
+        for status in ["180 Ringing", "200 OK"] {
+            let body = if status.starts_with("200") { SDP } else { "" };
+            h.core.receive(
+                response(ours, status, "b1", body).as_bytes(),
+                callee(),
+                h.now,
+                &mut h.media,
+            );
+        }
+        let sent = h.sent();
+        let to_caller: Vec<&str> = sent
+            .iter()
+            .filter(|(text, to)| *to == from && !text.starts_with("SIP/2.0 100"))
+            .map(|(text, _)| header(text, "Contact"))
+            .collect();
+        assert_eq!(
+            to_caller,
+            [
+                "<sips:telesto@192.0.2.1:5071>",
+                "<sips:telesto@192.0.2.1:5071>"
+            ],
+            "{uri}"
+        );
+        let (our_ok, _) = sent
+            .iter()
+            .find(|(text, _)| text.starts_with("SIP/2.0 200"))
+            .expect("our 200");
+        h.stream(caller_ack(our_ok, "TLS").as_bytes(), from);
+        // The caller does not refresh: we do, at half the interval.
+        h.advance(Duration::from_secs(61));
+        let sent = h.sent();
+        let (refresh, _) = sent
+            .iter()
+            .find(|(text, to)| text.starts_with("INVITE ") && *to == from)
+            .expect("our refresh");
+        assert_eq!(
+            header(refresh, "Contact"),
+            "<sips:telesto@192.0.2.1:5071>",
+            "{uri}"
+        );
+    }
+}
+
+/// A request to a `sips:` URI that came over UDP or plain TCP is refused
+/// with 416 and goes no further: it would rather fail than go on without
+/// TLS (RFC 5630 4). Over TLS it is taken, and a `sip:` URI is taken over
+/// any.
+#[test]
+fn a_sips_request_without_tls_is_refused() {
+    let mut h = Harness::new(Protocol::Udp);
+    let sips = invite_with("sips:4100@192.0.2.1", "TCP", "sips:alice@192.0.2.10:40001");
+    h.stream(sips.as_bytes(), tcp(caller(), 17));
+    let first: Vec<String> = h
+        .sent()
+        .iter()
+        .map(|(text, _)| text.lines().next().unwrap().to_owned())
+        .collect();
+    assert_eq!(first, ["SIP/2.0 416 Unsupported URI Scheme"]);
+    assert_eq!(h.core.calls(), 0);
+
+    let udp = sips
+        .replace("SIP/2.0/TCP", "SIP/2.0/UDP")
+        .replace("z9hG4bKinv", "z9hG4bKudp")
+        .replace("c1@test", "c2@test");
+    h.core
+        .receive(udp.as_bytes(), caller(), h.now, &mut h.media);
+    let sent = h.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].0.starts_with("SIP/2.0 416 "), "{}", sent[0].0);
+
+    let options = options("o1").replacen("OPTIONS sip:", "OPTIONS sips:", 1);
+    h.stream(options.as_bytes(), tcp(caller(), 17));
+    let sent = h.sent();
+    assert!(sent[0].0.starts_with("SIP/2.0 416 "), "{}", sent[0].0);
+
+    // Over TLS, the same call goes on.
+    let tls = Flow {
+        protocol: Protocol::Tls,
+        peer: caller(),
+        connection: 20,
+    };
+    let over_tls = sips
+        .replace("SIP/2.0/TCP", "SIP/2.0/TLS")
+        .replace("z9hG4bKinv", "z9hG4bKtls")
+        .replace("c1@test", "c3@test");
+    h.stream(over_tls.as_bytes(), tls);
+    assert!(h
+        .sent()
+        .iter()
+        .any(|(text, _)| text.starts_with("INVITE sip:4100@198.51.100.20:5060 ")));
+}
+
+/// Our Contact in a refresh keeps its transport: in angle brackets, so
+/// that `;transport=tcp` is the URI's and not the header's (RFC 3261
+/// 20.10).
+#[test]
+fn our_contact_in_a_refresh_keeps_its_transport() {
+    let mut h = Harness::with_session_timers(
+        Protocol::Tcp,
+        Some(sip_server::SessionTimers {
+            interval: 120,
+            min_se: 90,
+        }),
+    );
+    let from = tcp(caller(), 17);
+    h.stream(invite("TCP").as_bytes(), from);
+    let sent = h.sent();
+    let (ours, to) = sent
+        .iter()
+        .find(|(text, _)| text.starts_with("INVITE "))
+        .expect("our INVITE");
+    h.stream(
+        response(ours, "200 OK", "b1", SDP).as_bytes(),
+        tcp(to.peer, 18),
+    );
+    let sent = h.sent();
+    let (our_ok, _) = sent
+        .iter()
+        .find(|(text, _)| text.starts_with("SIP/2.0 200"))
+        .expect("our 200");
+    h.stream(caller_ack(our_ok, "TCP").as_bytes(), from);
+    h.advance(Duration::from_secs(61));
+    let sent = h.sent();
+    let (refresh, _) = sent
+        .iter()
+        .find(|(text, to)| text.starts_with("INVITE ") && *to == from)
+        .expect("our refresh");
+    assert_eq!(
+        header(refresh, "Contact"),
+        "<sip:telesto@192.0.2.1:5070;transport=tcp>"
+    );
+}
+
 /// A target's ring time: when it is up the callee is cancelled and given
 /// up as not answering. Counted from the dial, and not moved on by its
 /// provisional responses.

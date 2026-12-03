@@ -20,6 +20,7 @@ fn signal(kind: Kind, call: Option<u64>) -> Signal<'static> {
         cause: None,
         from: b"",
         to: b"",
+        secure: false,
         content_type: b"",
         body: b"",
         wire_id: b"",

@@ -139,7 +139,7 @@ At 6,000 legs a core the cores were full and packets were late, so that is past 
 
 ## What is built
 
-- **SIP:** UDP, TCP and TLS 1.3 with mutual authentication, IPv4 and IPv6. Early media, reliable provisional responses, late offers, forking, session timers, re-INVITE and hold.
+- **SIP:** UDP, TCP and TLS 1.3 with mutual authentication, `sips:` both ways, IPv4 and IPv6. Early media, reliable provisional responses, late offers, forking, session timers, re-INVITE and hold.
 - **Media:** RTP and SRTP through the server, RTCP on the RTP port, and latching to the real source behind NAT.
 - **Codecs:** any codec is relayed when both sides share it. G.711, G.722 and Opus are transcoded into each other when they share none.
 - **Scripts:** a Lua script can decide where a call goes, answer it, hold it while it decides, bridge it, hear how the callee gets on and play a tone of its choosing. A changed script is taken while the server runs: new calls get it, calls in progress keep theirs.

@@ -234,6 +234,7 @@ fn signal<'a>(call: Option<u64>, leg: Option<usize>, body: &'a [u8]) -> Signal<'
         cause: None,
         from: b"",
         to: b"",
+        secure: false,
         content_type: b"",
         body,
         wire_id: b"",

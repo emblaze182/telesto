@@ -60,6 +60,7 @@ fn event<'a>(kind: Kind, call: u64, leg: Option<usize>) -> Signal<'a> {
         cause: None,
         from: b"",
         to: b"",
+        secure: false,
         content_type: b"",
         body: b"",
         wire_id: b"",
