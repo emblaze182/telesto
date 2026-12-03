@@ -54,8 +54,8 @@ mutual: both sides show a certificate. It needs all three of
 | `--timer-c SECONDS` | `181` | How long a callee may ring with no final answer. Then it is cancelled and the caller gets 480 |
 | `--most-targets N` | `8` | How many targets one call may have at once. A script's longer list is an error of the script |
 | `--ring-within MS` | none | How long a target may take to answer, from when it is dialled. Then it is cancelled, as not answering |
-| `--response-within MS` | none | How long a target may take for its first response, 100 Trying included. Then it is given up as unreachable |
-| `--connect-within MS` | `10000` | How long a TCP or TLS connection has to open, ours and those taken alike. A target given up for it counts as unreachable |
+| `--response-within MS` | none | How long a target may take for its first response, 100 Trying included. Then it is given up as not answering, as at Timer B: 480 for the caller when no other target is left |
+| `--connect-within MS` | `10000` | How long a TCP or TLS connection has to open, ours and those taken alike. A target given up for it counts as overload, as a connection that fails: 503 for the caller when no other target is left |
 | `--info-unclaimed 501\|200` | `501` | The answer to an INFO outside a bridge that nothing takes. `200` for devices that treat an error as a fault |
 | `--script FILE` | off | A Lua script that decides what happens to calls. See [Scripting](scripting.md) |
 | `--script-reload SECONDS` | `10` | How often the script's file is read again. A changed script is taken for new calls. `0` for never |

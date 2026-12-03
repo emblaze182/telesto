@@ -409,10 +409,11 @@ pub struct Options {
     /// `Cause::NoAnswer`.
     pub ring: Option<Duration>,
     /// For its first response, a 100 included, from when it is dialed;
-    /// then it is given up as `Cause::Unreachable`.
+    /// then it is given up as `Cause::NoAnswer`, as at Timer B.
     pub response: Option<Duration>,
     /// For a connection to it to open, over TCP or TLS, from when it is
-    /// dialed; then it is given up as `Cause::Unreachable`. It can only
+    /// dialed; then it is given up as `Cause::Overload`, as when a
+    /// connection fails. It can only
     /// shorten the node's time for a connection, which every call to
     /// that address shares.
     pub connect: Option<Duration>,

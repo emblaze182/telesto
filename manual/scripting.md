@@ -177,8 +177,8 @@ or that it ends. These are the ways to say it.
 | `call:hangup(cause)` | Ends the call |
 
 When no target comes, `dial` returns `nil` and why: `"busy"`,
-`"no_answer"`, `"rejected"`, `"unreachable"`, or `"timeout"` when its
-time was up. Of several targets, why is that of the last to go. The
+`"no_answer"`, `"rejected"`, `"unreachable"`, `"overload"` when a
+connection could not be had, or `"timeout"` when its time was up. Of several targets, why is that of the last to go. The
 script then decides again, as for a new call: it can dial other
 targets, hang up, or wait first (see [A call that is held](#a-call-that-is-held)).
 
@@ -205,8 +205,8 @@ it is dialled:
 | Option | When it is up |
 |---|---|
 | `ring` | The target has not answered: it is cancelled, as `"no_answer"` |
-| `response` | The target has said nothing, not even 100 Trying: it is given up as `"unreachable"` |
-| `connect` | Over TCP or TLS, its connection has not opened: it is given up as `"unreachable"` |
+| `response` | The target has said nothing, not even 100 Trying: it is given up as `"no_answer"`, as at Timer B |
+| `connect` | Over TCP or TLS, its connection has not opened: it is given up as `"overload"`, as when a connection fails |
 
 Options in a table in place of the time hold for every target of the
 call; a target in a table with its URI first has its own, which come

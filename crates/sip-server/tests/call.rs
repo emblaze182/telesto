@@ -3406,7 +3406,7 @@ fn a_target_over_tcp_is_called_over_tcp() {
 }
 
 /// A target's response and ring times on the wire: one that says nothing
-/// is given up as unreachable, one that rings too long is cancelled and
+/// is given up as not answering, one that rings too long is cancelled and
 /// given up as not answering, each in its own time, long before Timer B
 /// or Timer C.
 #[test]
@@ -3418,7 +3418,7 @@ fn a_targets_response_and_ring_times_hold_on_the_wire() {
     let script = r#"
         function on_call(call)
           local leg, why = call:dial("sip:silent@SILENT", { response = 300 })
-          if leg or why ~= "unreachable" then return call:hangup("rejected") end
+          if leg or why ~= "no_answer" then return call:hangup("rejected") end
           leg, why = call:dial({ { "sip:desk@DESK", ring = 400 } })
           if not leg then call:hangup(why) end
         end

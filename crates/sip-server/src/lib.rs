@@ -463,6 +463,11 @@ pub const HOLD_LIMIT: Duration = Duration::from_secs(30);
 /// than 3 minutes; see `Config::timer_c`.
 pub const TIMER_C: Duration = Duration::from_secs(181);
 
+/// How long the caller goes without a provisional response while its
+/// callees send more: then the next goes to it, so that a proxy before it
+/// keeps its Timer C going (RFC 3261 13.3.1.1).
+const TELL_AGAIN: Duration = Duration::from_secs(60);
+
 /// A reliable provisional response to the caller, waiting for its PRACK.
 struct Reliable {
     rseq: u32,
@@ -598,6 +603,10 @@ struct CallSlot {
     failed: Option<Cause>,
     /// Not answered and not over yet: counted in `Core::setup`.
     in_setup: bool,
+    /// When the last provisional response went to the caller, and whether
+    /// one with early media did.
+    told: Option<Instant>,
+    told_early: bool,
     /// The call is over. Its slot stays only while a callee's INVITE still
     /// waits for a final response (`release_if_done`).
     done: bool,
@@ -1532,6 +1541,8 @@ impl<T: Transport> Core<T> {
                 hold_until: None,
                 failed: None,
                 in_setup: true,
+                told: None,
+                told_early: false,
                 done: false,
             },
         );
@@ -2328,8 +2339,9 @@ impl<T: Transport> Core<T> {
             .is_none_or(|id| self.transactions.unanswered(id));
         let cause = match limit {
             Limit::Ring => Cause::NoAnswer,
-            Limit::Response if silent => Cause::Unreachable,
-            Limit::Connect if silent && !self.transport.ready(sip.peer) => Cause::Unreachable,
+            // As at Timer B, and as a connection that fails.
+            Limit::Response if silent => Cause::NoAnswer,
+            Limit::Connect if silent && !self.transport.ready(sip.peer) => Cause::Overload,
             _ => return,
         };
         slot.ended_by = None;
@@ -2437,11 +2449,29 @@ impl<T: Transport> Core<T> {
         };
         match (slot.call.role(leg), command) {
             (Some(Role::Caller), Command::Provisional(answer)) => {
-                let sdp = answer.map(|answer| {
+                // The caller is told that it rings, and that early media
+                // comes, once each: not again for each callee of a ring
+                // group, nor for each repeat, unless it has heard nothing
+                // for a while.
+                let now = self.now;
+                let Some(slot) = self.calls.get_mut(&key) else {
+                    return;
+                };
+                let early = answer.is_some();
+                let news = (early && !slot.told_early)
+                    || slot
+                        .told
+                        .is_none_or(|at| now.saturating_duration_since(at) >= TELL_AGAIN);
+                if !news {
+                    return;
+                }
+                slot.told = Some(now);
+                slot.told_early |= early;
+                let sdp = answer.and_then(|answer| {
                     self.leg_mut(key, leg)
                         .map(|sip| sip.media.write_answer(&answer).to_owned())
                 });
-                match sdp.flatten() {
+                match sdp {
                     Some(sdp) => {
                         self.respond_caller(key, leg, 183, b"Session Progress", Some(&sdp), media)
                     }

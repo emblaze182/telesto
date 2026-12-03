@@ -812,8 +812,9 @@ fn a_target_that_rings_too_long_is_given_up() {
 }
 
 /// A target's response time: one that has said nothing by then, not even
-/// 100, is given up as unreachable, and nothing is sent it (no CANCEL
-/// before a provisional response). One that said 100 is kept.
+/// 100, is given up as not answering, as at Timer B, and nothing is sent
+/// it (no CANCEL before a provisional response). One that said 100 is
+/// kept.
 #[test]
 fn a_target_that_does_not_respond_in_time_is_given_up() {
     let response_in = Options {
@@ -829,7 +830,7 @@ fn a_target_that_does_not_respond_in_time_is_given_up() {
     assert!(gone.borrow().is_empty());
     h.sent();
     h.advance(Duration::from_millis(1));
-    assert_eq!(*gone.borrow(), [(Some(1), Some(Cause::Unreachable))]);
+    assert_eq!(*gone.borrow(), [(Some(1), Some(Cause::NoAnswer))]);
     assert!(!h.sent().iter().any(|(text, _)| text.starts_with("CANCEL")));
 
     let (mut h, gone, invites) = dialed(
@@ -849,8 +850,8 @@ fn a_target_that_does_not_respond_in_time_is_given_up() {
 }
 
 /// A target's connect time, over TCP or TLS: one whose connection has
-/// not opened by then is given up as unreachable; one whose connection
-/// is open, or that is over UDP, is kept.
+/// not opened by then is given up as overload, as when a connection
+/// fails; one whose connection is open, or that is over UDP, is kept.
 #[test]
 fn a_target_whose_connection_does_not_open_in_time_is_given_up() {
     let connect = Options {
@@ -898,7 +899,7 @@ fn a_target_whose_connection_does_not_open_in_time_is_given_up() {
         &["198.51.100.30:5070"],
     );
     h.advance(Duration::from_millis(300));
-    assert_eq!(*gone.borrow(), [(Some(1), Some(Cause::Unreachable))]);
+    assert_eq!(*gone.borrow(), [(Some(1), Some(Cause::Overload))]);
 }
 
 /// The node's options hold for targets that have none of their own, and
@@ -946,11 +947,65 @@ fn the_nodes_options_hold_where_a_target_has_none() {
     // module's options for it come first.
     let (mut h, gone, _) = dialed(vec![Target::route(Options::default())], calling, &[]);
     h.advance(Duration::from_millis(700));
-    assert_eq!(*gone.borrow(), [(Some(1), Some(Cause::Unreachable))]);
+    assert_eq!(*gone.borrow(), [(Some(1), Some(Cause::NoAnswer))]);
     let (mut h, gone, invites) = dialed(vec![Target::route(own)], Calling::default(), &[]);
     assert_eq!(invites[0].1.peer, callee());
     h.advance(Duration::from_millis(1_000));
     assert_eq!(*gone.borrow(), [(Some(1), Some(Cause::NoAnswer))]);
+}
+
+/// What reaches the caller when `invites[at]` answers with `status`: the
+/// first line of each message.
+fn to_caller(
+    h: &mut Harness,
+    invites: &[(String, Flow)],
+    at: usize,
+    status: &str,
+    body: &str,
+) -> Vec<String> {
+    let (invite, to) = &invites[at];
+    let text = response(invite, status, &format!("b{at}"), body);
+    h.core
+        .receive(text.as_bytes(), to.peer, h.now, &mut h.media);
+    h.sent()
+        .into_iter()
+        .filter(|(_, flow)| flow.peer == caller())
+        .map(|(text, _)| text.lines().next().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// A ring group tells the caller once that it rings: the first 180 goes
+/// to the caller, and the first with early media, and no other until a
+/// minute has passed since the last, so that a proxy before the caller
+/// keeps its Timer C going.
+#[test]
+fn a_ring_group_tells_the_caller_once_that_it_rings() {
+    let (mut h, _, invites) = dialed(
+        vec![
+            "sip:a@198.51.100.30".into(),
+            "sip:b@198.51.100.31".into(),
+            "sip:c@198.51.100.32".into(),
+        ],
+        Calling::default(),
+        &[],
+    );
+    h.sent();
+    let ringing = ["SIP/2.0 180 Ringing"];
+    assert_eq!(to_caller(&mut h, &invites, 0, "180 Ringing", ""), ringing);
+    assert!(to_caller(&mut h, &invites, 1, "180 Ringing", "").is_empty());
+    assert!(to_caller(&mut h, &invites, 0, "180 Ringing", "").is_empty());
+    // Early media is news; another's, or the same again, is not.
+    assert_eq!(
+        to_caller(&mut h, &invites, 1, "183 Session Progress", SDP),
+        ["SIP/2.0 183 Session Progress"]
+    );
+    assert!(to_caller(&mut h, &invites, 2, "183 Session Progress", SDP).is_empty());
+    assert!(to_caller(&mut h, &invites, 1, "183 Session Progress", SDP).is_empty());
+    h.advance(Duration::from_secs(59));
+    assert!(to_caller(&mut h, &invites, 2, "180 Ringing", "").is_empty());
+    h.advance(Duration::from_secs(1));
+    assert_eq!(to_caller(&mut h, &invites, 2, "180 Ringing", ""), ringing);
+    assert!(to_caller(&mut h, &invites, 0, "180 Ringing", "").is_empty());
 }
 
 /// The most targets of one call at once is the node's to set: a list

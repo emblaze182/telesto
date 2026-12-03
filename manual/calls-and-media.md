@@ -66,6 +66,11 @@ telesto never plays a ringing tone of its own.
 - **183 with SDP** is early media. The callee's audio is carried to the
   caller before the answer: an announcement, or the far network's own
   ringing tone.
+- **The caller is told once.** Of all the 180s and 183s of a call's
+  callees, the caller gets the first, and the first with early media.
+  Another goes to it only when a minute has passed since the last, so
+  that a proxy before it keeps waiting. A ring group of 100 rings the
+  caller once, not 100 times.
 - **Reliable provisional responses** (100rel and PRACK) are supported on
   both sides.
 - **The first answer wins.** When a call forks and several phones
