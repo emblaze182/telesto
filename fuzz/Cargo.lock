@@ -16,13 +16,6 @@ dependencies = [
 [[package]]
 name = "aoede"
 version = "0.1.0"
-dependencies = [
- "aoede-audio",
-]
-
-[[package]]
-name = "aoede-audio"
-version = "0.1.0"
 
 [[package]]
 name = "arbitrary"
