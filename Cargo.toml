@@ -3,6 +3,7 @@ resolver = "2"
 # The fuzz targets have their own lock file.
 exclude = ["fuzz"]
 members = [
+  "crates/audio",
   "crates/cdr",
   "crates/fsk",
   "crates/media-relay",
@@ -32,9 +33,8 @@ repository = "https://github.com/emblaze182/telesto"
 publish = false
 
 [workspace.dependencies]
-# The Opus codec and the linear audio between codecs come from aoede,
-# expected as a folder beside this one.
-audio = { package = "aoede-audio", path = "../aoede/crates/aoede-audio" }
+audio = { path = "crates/audio" }
+# The Opus codec comes from aoede, expected as a folder beside this one.
 opus = { package = "aoede", path = "../aoede/crates/aoede" }
 
 [profile.release]

@@ -38,6 +38,7 @@
 //! decoder and encoder. A leg's listening tap (`listen`) has a decoder
 //! of its own.
 
+use crate::opus_audio::{OpusDecoder, OpusEncoder};
 use audio::{g722, Alaw, Decode, Downsampler, Encode, Mulaw, Rate, Upsampler, MAX_FRAME};
 
 /// The codecs the stage can decode and encode.
@@ -70,7 +71,7 @@ impl Codec {
             Codec::Pcma => Box::new(Alaw),
             Codec::Pcmu => Box::new(Mulaw),
             Codec::G722 => Box::new(g722::Decoder::new()),
-            Codec::Opus => Box::new(opus::Decoder::new(rate)),
+            Codec::Opus => Box::new(OpusDecoder::new(rate)),
         }
     }
 
@@ -84,9 +85,9 @@ impl Codec {
                 let bitrate = wishes
                     .max_bitrate
                     .map_or(ours, |most| most.clamp(OPUS_LEAST_BITRATE, ours));
-                let mut encoder = opus::Encoder::for_linear(rate, bitrate);
-                encoder.leave_pauses_unsent(wishes.pauses_unsent);
-                encoder.copies_on_loss(wishes.copies);
+                let mut encoder = OpusEncoder::new(rate, bitrate);
+                encoder.codec().leave_pauses_unsent(wishes.pauses_unsent);
+                encoder.codec().copies_on_loss(wishes.copies);
                 Box::new(encoder)
             }
         }

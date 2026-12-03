@@ -29,6 +29,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod listen;
+mod opus_audio;
 pub mod rtcp;
 mod rtp;
 mod table;
@@ -37,6 +38,7 @@ mod worker;
 
 pub use audio::{Report, Stage};
 pub use listen::{Change, Listen, Tap, MOST_STAGES};
+pub use opus_audio::{OpusDecoder, OpusEncoder};
 pub use rtp::{is_rtcp, parse, payload_length, rewrite, Header, Invalid};
 pub use srtp::{MasterKey, Suite};
 pub use table::{Counters, Decision, DropReason, Event, LegSrtp, Table, Timing};

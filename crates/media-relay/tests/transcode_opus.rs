@@ -2,7 +2,6 @@
 //! 8 kHz on leg A, Opus on leg B, each way through linear audio at 8 kHz.
 
 use audio::g711::{alaw_to_linear, linear_to_alaw};
-use audio::{Decode, Rate};
 use media_relay::{parse, Codec, Decision, Table, Timing, Transcode, Transcoder, Wishes};
 use std::net::SocketAddr;
 
@@ -154,7 +153,7 @@ impl Bridge {
 #[test]
 fn a_law_arrives_and_opus_leaves() {
     let mut bridge = Bridge::new();
-    let mut decoder = opus::Decoder::new(Rate::Hz8000);
+    let mut decoder = opus::Decoder::new(opus::silk::Output::Hz8000);
     let mut heard = Vec::new();
     let mut last: Option<(u16, u32)> = None;
     for n in 0..50u32 {
@@ -210,7 +209,7 @@ fn a_long_packet_leaves_as_one_opus_packet() {
     // one packet; 120 ms is two frames of 60 ms.
     for milliseconds in [40u32, 60, 80, 100, 120] {
         let mut bridge = Bridge::new();
-        let mut decoder = opus::Decoder::new(Rate::Hz8000);
+        let mut decoder = opus::Decoder::new(opus::silk::Output::Hz8000);
         let samples = 8 * milliseconds;
         let mut timestamp = 160;
         let mut last = None;

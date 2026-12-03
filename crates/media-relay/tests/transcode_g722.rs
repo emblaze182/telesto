@@ -4,7 +4,7 @@
 //! other side it stays at 16 kHz, and Opus is wideband.
 
 use audio::g711::{alaw_to_linear, linear_to_alaw};
-use audio::{g722, Decode, Encode, Rate};
+use audio::{g722, Decode, Encode};
 use media_relay::{parse, Codec, Decision, Table, Timing, Transcode, Transcoder, Wishes};
 use std::net::SocketAddr;
 
@@ -210,7 +210,7 @@ fn opus_and_g722_are_transcoded_at_16_khz() {
     // Toward A: Opus on its clock of 48 kHz, wideband: SILK at 16 kHz
     // in 20 ms is the first byte's configuration 9.
     steady(&at_a, 960);
-    let mut decoder = opus::Decoder::new(Rate::Hz16000);
+    let mut decoder = opus::Decoder::new(opus::silk::Output::Hz16000);
     let mut heard = Vec::new();
     for (_, payload) in &at_a {
         assert_eq!(payload[0] >> 3, 9, "wideband");

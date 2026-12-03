@@ -53,6 +53,13 @@ name = "aoede-audio"
 version = "0.1.0"
 
 [[package]]
+name = "audio"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -325,7 +332,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 name = "fsk"
 version = "0.1.0"
 dependencies = [
- "aoede-audio",
+ "audio",
 ]
 
 [[package]]
@@ -472,7 +479,7 @@ name = "media-relay"
 version = "0.1.0"
 dependencies = [
  "aoede",
- "aoede-audio",
+ "audio",
  "criterion",
  "libc",
  "srtp",
@@ -679,7 +686,7 @@ name = "relay-load"
 version = "0.1.0"
 dependencies = [
  "aoede",
- "aoede-audio",
+ "audio",
  "libc",
  "media-relay",
  "srtp",
@@ -866,7 +873,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "signal"
 version = "0.1.0"
 dependencies = [
- "aoede-audio",
+ "audio",
 ]
 
 [[package]]
@@ -914,7 +921,7 @@ name = "sip-server"
 version = "0.1.0"
 dependencies = [
  "aoede",
- "aoede-audio",
+ "audio",
  "cdr",
  "criterion",
  "getrandom",
@@ -1032,7 +1039,7 @@ dependencies = [
 name = "tones"
 version = "0.1.0"
 dependencies = [
- "aoede-audio",
+ "audio",
  "criterion",
  "signal",
 ]

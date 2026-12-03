@@ -314,7 +314,7 @@ fn a_tap_sends_in_the_legs_codec_under_the_number_the_leg_takes() {
     );
     line.tell(1, 25, 80);
     let packets: Vec<Vec<u8>> = (0..25).map(|_| line.tick().expect("audio")).collect();
-    let mut decoder = opus::Decoder::new(Rate::Hz8000);
+    let mut decoder = media_relay::OpusDecoder::new(Rate::Hz8000);
     let mut pcm = [0i16; 160];
     let mut heard = 0.0;
     for (place, packet) in packets.iter().enumerate() {

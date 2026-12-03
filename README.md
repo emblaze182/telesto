@@ -157,6 +157,7 @@ Not built yet: configuration files, registration, a SIP proxy in front for TCP a
 | `sip-dialog` | dialogs and session timers |
 | `sdp` | SDP |
 | `srtp` | SRTP and SRTCP |
+| `audio` | linear audio between codecs: G.711, G.722, conversion between 8 and 16 kHz |
 | `media-relay` | the media relay: one worker per media core, transcoding, RTCP |
 | `session` | calls and their legs, joined to the relay |
 | `signal` | the signal bus between a signalling core and its modules |
@@ -166,7 +167,7 @@ Not built yet: configuration files, registration, a SIP proxy in front for TCP a
 | `udp-batch` | batched UDP input and output |
 | `sip-server` | the signalling core and the `telesto` program |
 
-The Opus codec and the audio types come from [aoede](https://github.com/emblaze182/aoede), which is expected as a folder beside this one.
+The Opus codec comes from [aoede](https://github.com/emblaze182/aoede), which is expected as a folder beside this one.
 
 ## Building and testing
 

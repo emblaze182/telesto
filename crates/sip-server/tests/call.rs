@@ -1216,7 +1216,6 @@ fn a_key_press_reaches_the_other_phone_by_the_carrier_it_has() {
 #[test]
 fn a_mu_law_phone_calls_an_opus_phone_and_they_hear_each_other() {
     use audio::g711::{linear_to_mulaw, mulaw_to_linear};
-    use audio::Decode;
     let caller = Phone::new("127.0.0.1");
     let callee = Phone::new("127.0.0.1");
     let server = Server::start(callee.sip_address(), 31_860);
@@ -1338,7 +1337,7 @@ fn a_mu_law_phone_calls_an_opus_phone_and_they_hear_each_other() {
 
     // A tone in µ-law from the caller arrives at the callee as Opus, a
     // packet for a packet, at about its power once the codec has settled.
-    let mut decoder = opus::Decoder::new(audio::Rate::Hz8000);
+    let mut decoder = opus::Decoder::new(opus::silk::Output::Hz8000);
     let mut last = 0.0;
     for sequence in 1..=30u16 {
         let mulaw: Vec<u8> = tone(160 * usize::from(sequence))

@@ -221,7 +221,7 @@ fn a_pause_left_unsent_after_the_last_tone_ends_the_sequence() {
 fn a_sequence_through_opus_is_heard_with_a_packet_lost() {
     let tones = [8, 1, 10, 6, 2];
     let mut tapped = Tapped::new(Codec::Opus, 111, 48_000);
-    let mut encoder = opus::Encoder::for_linear(Rate::Hz8000, 16_000);
+    let mut encoder = media_relay::OpusEncoder::new(Rate::Hz8000, 16_000);
     let mut payload = [0u8; 400];
     let mut heard = Vec::new();
     for (number, frame) in sequence(&tones, 8_000).chunks_exact(160).enumerate() {
