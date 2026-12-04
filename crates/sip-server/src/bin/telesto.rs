@@ -370,6 +370,10 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     if media.is_empty() {
         media = advertise.clone();
     }
+    // Bound now, so that with a port of 0 the port the system gave is
+    // the one in our Via and Contact, and in the start line.
+    let sockets = bind_udp(listen, sip_cores)?;
+    let listen = sockets[0].local_addr()?;
     let mut config = Config {
         port: listen.port(),
         tcp_port: streams.tcp.map_or(listen.port(), |address| address.port()),
@@ -414,7 +418,6 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         cores,
         ..Default::default()
     })?;
-    let sockets = bind_udp(listen, sip_cores)?;
     eprintln!(
         "telesto: SIP on {listen}, route {} {route}, {sip_cores} signaling core{}",
         route_protocol.via(),

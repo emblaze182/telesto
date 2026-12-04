@@ -1,8 +1,10 @@
 //! The telesto program on SIGTERM: it drains, ends what is left
 //! at the deadline, finishes its call records and exits.
 
+use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 fn header<'a>(text: &'a str, name: &str) -> &'a str {
@@ -89,48 +91,56 @@ CSeq: {cseq} {method}\r\nContact: <sip:alice@{}>\r\n",
     text
 }
 
-/// telesto on a free port, its route `callee`, call records in `cdr`.
+/// telesto on a port of its own, its route `callee`, call records in
+/// `cdr`, its media on the 20 ports from `ports`.
 struct Node {
     child: Child,
     sip: SocketAddr,
+    /// What it says on stderr, a line at a time, after its SIP line.
+    said: Receiver<String>,
 }
 
 impl Node {
+    /// It binds port 0 and says on stderr which port it got, so that no
+    /// test beside it can take that port first.
     fn start(callee: SocketAddr, cdr: &std::path::Path, ports: u16, extra: &[&str]) -> Self {
-        Self::start_with(callee, cdr, ports, extra, Stdio::null())
-    }
-
-    /// The same, with where its stderr goes.
-    fn start_with(
-        callee: SocketAddr,
-        cdr: &std::path::Path,
-        ports: u16,
-        extra: &[&str],
-        stderr: Stdio,
-    ) -> Self {
-        let port = {
-            let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
-            probe.local_addr().unwrap().port()
-        };
-        let sip: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_telesto"))
-            .args(["--listen", &sip.to_string()])
+        let mut child = Command::new(env!("CARGO_BIN_EXE_telesto"))
+            .args(["--listen", "127.0.0.1:0"])
             .args(["--advertise", "127.0.0.1", "--route", &callee.to_string()])
             .args(["--ports", &format!("{ports}-{}", ports + 19)])
             .args(["--cdr", cdr.to_str().unwrap()])
             .args(extra)
             .stdout(Stdio::null())
-            .stderr(stderr)
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let node = Self { child, sip };
+        let stderr = child.stderr.take().unwrap();
+        let (lines, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = lines.send(line);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let sip: SocketAddr = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match said.recv_timeout(left) {
+                Ok(line) => {
+                    if let Some(rest) = line.strip_prefix("telesto: SIP on ") {
+                        break rest.split(',').next().unwrap().parse().unwrap();
+                    }
+                }
+                Err(_) => panic!("telesto did not say where it takes SIP"),
+            }
+        };
+        assert_ne!(sip.port(), 0, "the port it got");
+        let node = Self { child, sip, said };
         // Until it answers OPTIONS.
         let probe = Phone::new();
         probe
             .socket
             .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             probe.send(
                 &request(
@@ -148,6 +158,12 @@ impl Node {
             }
             assert!(Instant::now() < deadline, "telesto did not start");
         }
+    }
+
+    /// How it exited, and all it said after its SIP line.
+    fn exit_and_said(&mut self) -> (std::process::ExitStatus, String) {
+        let status = self.child.wait().unwrap();
+        (status, self.said.iter().collect::<Vec<_>>().join("\n"))
     }
 
     fn signal(&self, name: &str) {
@@ -301,10 +317,9 @@ fn a_second_sigterm_stops_at_once() {
 /// refused.
 #[test]
 fn the_dns_cache_is_the_programs_to_size() {
-    use std::io::BufRead;
     let dir = records_dir("dns-cache");
     let callee = Phone::new();
-    let mut node = Node::start_with(
+    let mut node = Node::start(
         callee.me,
         &dir,
         37_900,
@@ -318,18 +333,8 @@ fn the_dns_cache_is_the_programs_to_size() {
             "--dns-server",
             "[::1]:5354",
         ],
-        Stdio::piped(),
     );
-    let stderr = node.child.stderr.take().unwrap();
-    let (lines, seen) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-        {
-            let _ = lines.send(line);
-        }
-    });
+    let seen = &node.said;
     let line = loop {
         match seen.recv_timeout(Duration::from_secs(5)) {
             Ok(line) if line.starts_with("telesto: DNS ") => break line,
@@ -409,6 +414,13 @@ fn sigint_stops_at_once_with_a_call_up() {
         node.sip,
     );
     let incoming = callee.expect("INVITE ").expect("our INVITE to the callee");
+    // Our address in it has the port the node got, not the 0 it was given.
+    let ours = format!("127.0.0.1:{}", node.sip.port());
+    assert!(header(&incoming, "Via").contains(&ours), "{incoming}");
+    assert_eq!(
+        header(&incoming, "Contact"),
+        format!("<sip:telesto@{ours}>")
+    );
     callee.answer(&incoming, "180 Ringing", "bob", "", node.sip);
     caller.expect("SIP/2.0 180").expect("ringing");
 
@@ -424,20 +436,10 @@ fn sigint_stops_at_once_with_a_call_up() {
 /// `--report` seconds, and not only when it exits.
 #[test]
 fn a_running_node_reports_its_calls() {
-    use std::io::BufRead;
     let dir = records_dir("report");
     let callee = Phone::new();
-    let mut node = Node::start_with(callee.me, &dir, 37_300, &["--report", "1"], Stdio::piped());
-    let stderr = node.child.stderr.take().unwrap();
-    let (lines, seen) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-        {
-            let _ = lines.send(line);
-        }
-    });
+    let mut node = Node::start(callee.me, &dir, 37_300, &["--report", "1"]);
+    let seen = &node.said;
     let deadline = Instant::now() + Duration::from_secs(5);
     let report = loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -457,7 +459,6 @@ fn a_running_node_reports_its_calls() {
 /// and does not start with one it cannot, saying why.
 #[test]
 fn a_script_is_loaded_at_the_start_and_a_bad_one_stops_it() {
-    use std::io::Read;
     let dir = records_dir("script");
     let good = dir.join("good.lua");
     std::fs::write(
@@ -466,22 +467,15 @@ fn a_script_is_loaded_at_the_start_and_a_bad_one_stops_it() {
     )
     .unwrap();
     let callee = Phone::new();
-    let mut node = Node::start_with(
+    let mut node = Node::start(
         callee.me,
         &dir,
         37_400,
         &["--script", good.to_str().unwrap()],
-        Stdio::piped(),
     );
     node.signal("TERM");
-    let mut said = String::new();
-    node.child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut said)
-        .unwrap();
-    assert!(node.child.wait().unwrap().success());
+    let (status, said) = node.exit_and_said();
+    assert!(status.success());
     assert!(said.contains("telesto: script "), "{said}");
     assert!(said.contains("good.lua"), "{said}");
 
@@ -522,7 +516,6 @@ fn version_of(text: &str) -> String {
 /// version that does not load is not taken.
 #[test]
 fn a_changed_script_is_taken_for_new_calls_and_calls_in_progress_keep_theirs() {
-    use std::io::BufRead;
     let dir = records_dir("reload");
     let file = dir.join("calls.lua");
     // Each version written whole and renamed over the file.
@@ -534,23 +527,13 @@ fn a_changed_script_is_taken_for_new_calls_and_calls_in_progress_keep_theirs() {
     let first = "function on_call(call)\n  call:sleep(5000)\n  call:hangup('busy')\nend\n";
     write(first);
     let callee = Phone::new();
-    let mut node = Node::start_with(
+    let mut node = Node::start(
         callee.me,
         &dir,
         37_500,
         &["--script", file.to_str().unwrap(), "--script-reload", "1"],
-        Stdio::piped(),
     );
-    let stderr = node.child.stderr.take().unwrap();
-    let (lines, seen) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-        {
-            let _ = lines.send(line);
-        }
-    });
+    let seen = &node.said;
     let said = |what: &str| loop {
         match seen.recv_timeout(Duration::from_secs(5)) {
             Ok(line) if line.contains(what) => break line,
@@ -678,7 +661,6 @@ fn the_check_says_whether_a_script_loads_without_starting_a_node() {
 /// cannot be stops the start.
 #[test]
 fn the_times_and_targets_of_a_call_are_the_programs_to_set() {
-    use std::io::BufRead;
     let dir = records_dir("calling");
     let file = dir.join("calls.lua");
     std::fs::write(
@@ -689,10 +671,10 @@ fn the_times_and_targets_of_a_call_are_the_programs_to_set() {
     .unwrap();
     let callee = Phone::new();
     let caller = Phone::new();
-    let mut node = Node::start_with(
+    let mut node = Node::start(
         callee.me,
         &dir,
-        37_600,
+        38_700,
         &[
             "--ring-within",
             "300",
@@ -701,18 +683,8 @@ fn the_times_and_targets_of_a_call_are_the_programs_to_set() {
             "--script",
             file.to_str().unwrap(),
         ],
-        Stdio::piped(),
     );
-    let stderr = node.child.stderr.take().unwrap();
-    let (lines, seen) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-        {
-            let _ = lines.send(line);
-        }
-    });
+    let seen = &node.said;
     let ack = |answer: &str, call: &str| {
         let ack = request("ACK", &caller, call, 1, header(answer, "To"), "")
             .replace("branch=z9hG4bKACK", "branch=z9hG4bKINVITE");

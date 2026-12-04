@@ -18,7 +18,7 @@ telesto --route 192.0.2.50:5060 --advertise 192.0.2.10 \
 |---|---|---|
 | `--route ADDRESS` | required | Where every call goes. `ADDRESS` is UDP; `tcp:ADDRESS` or `tls:ADDRESS` for a stream. `udp:ADDRESS` also works |
 | `--advertise IP` | required | This server's address toward peers of that family, for Via, Contact and SDP. Give it once for IPv4 and once for IPv6 if both are used |
-| `--listen ADDRESS` | `[::]:5060` | Where SIP over UDP is taken. The default is dual stack: IPv4 and IPv6 share one socket |
+| `--listen ADDRESS` | `[::]:5060` | Where SIP over UDP is taken. The default is dual stack: IPv4 and IPv6 share one socket. Port 0 takes a port the system gives, which the start line names |
 | `--media IP` | the `--advertise` addresses | An address media ports are opened on. Repeat it for more addresses |
 | `--ports FIRST-LAST` | `20000-29999` | The media port range on each media address |
 
