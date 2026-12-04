@@ -55,7 +55,7 @@
 //! least), one for each name and record type; once that many are held,
 //! the eighth that expires soonest goes. The DNS servers are those of
 //! `/etc/resolv.conf`, or each `--dns-server`, an address with port 53 or
-//! its own. DNSSEC is not checked.
+//! its own, three at most. DNSSEC is not checked.
 //!
 //! **Certificates.** `--tls-check-out` is what a callee's certificate must
 //! show over TLS, beside a chain to `--tls-ca`: `none` (encryption only),
@@ -255,10 +255,19 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             "--connect-within" => streams.open_within = millis(&flag, &value)?,
             "--names-out" => calling.options.names = Some(on_off(&flag, &value)?),
             "--names-in" => calling.names_in = on_off(&flag, &value)?,
-            "--dns-server" => dns_servers.push(match value.parse::<SocketAddr>() {
-                Ok(address) => address,
-                Err(_) => SocketAddr::new(value.parse()?, 53),
-            }),
+            "--dns-server" => {
+                if dns_servers.len() == names::MOST_SERVERS {
+                    return Err(format!(
+                        "--dns-server may be given {} times at most",
+                        names::MOST_SERVERS
+                    )
+                    .into());
+                }
+                dns_servers.push(match value.parse::<SocketAddr>() {
+                    Ok(address) => address,
+                    Err(_) => SocketAddr::new(value.parse()?, 53),
+                });
+            }
             "--dns-cache" => {
                 dns_cache = value
                     .parse()

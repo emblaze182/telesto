@@ -76,7 +76,7 @@ check the certificate fails does not use it.
 |---|---|---|
 | `--names-out on\|off` | `off` | Lets a target's host be a name, looked up in DNS |
 | `--names-in on\|off` | `off` | Looks up the names in requests that come to the node, where its answers and later requests go |
-| `--dns-server ADDRESS` | those of `/etc/resolv.conf` | A DNS server, as an IP address with port 53 or its own port. Repeat it for more, up to three |
+| `--dns-server ADDRESS` | those of `/etc/resolv.conf` | A DNS server, as an IP address with port 53 or its own port. Repeat it for more, up to three; a fourth stops the start |
 | `--dns-cache N` | `1000` | The most DNS answers kept, one for each name and record type; 16 at least |
 
 With `--names-out on`, a target such as `sip:desk@pbx.example.com` is

@@ -33,9 +33,9 @@ const MOST_ASKING: usize = 256;
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// What a question over TCP has, to connect and to be answered.
 const TCP_WITHIN: Duration = Duration::from_secs(2);
-/// The servers `/etc/resolv.conf` may list, as the system's resolver
-/// takes them (MAXNS).
-const MOST_SERVERS: usize = 3;
+/// The most servers asked: as many as `/etc/resolv.conf` may list, as the
+/// system's resolver takes them (MAXNS), and the operator may give.
+pub const MOST_SERVERS: usize = 3;
 const WAKE: mio::Token = mio::Token(usize::MAX);
 
 /// The node's names: its cache, and the way to its worker. Cheap to clone;

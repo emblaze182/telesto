@@ -308,7 +308,16 @@ fn the_dns_cache_is_the_programs_to_size() {
         callee.me,
         &dir,
         37_900,
-        &["--dns-cache", "200", "--dns-server", "127.0.0.1:5353"],
+        &[
+            "--dns-cache",
+            "200",
+            "--dns-server",
+            "127.0.0.1:5353",
+            "--dns-server",
+            "127.0.0.2",
+            "--dns-server",
+            "[::1]:5354",
+        ],
         Stdio::piped(),
     );
     let stderr = node.child.stderr.take().unwrap();
@@ -328,7 +337,10 @@ fn the_dns_cache_is_the_programs_to_size() {
             Err(_) => panic!("no DNS line at the start"),
         }
     };
-    assert!(line.contains("127.0.0.1:5353"), "{line}");
+    assert!(
+        line.contains("127.0.0.1:5353 127.0.0.2:53 [::1]:5354"),
+        "{line}"
+    );
     assert!(line.contains("at most 200 answers"), "{line}");
     node.signal("TERM");
     assert!(node.exited_within(Duration::from_secs(5)).is_some());
@@ -347,6 +359,41 @@ fn the_dns_cache_is_the_programs_to_size() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// At most three DNS servers, as `/etc/resolv.conf` may list: a fourth
+/// `--dns-server` stops the start.
+#[test]
+fn a_fourth_dns_server_is_refused() {
+    let callee = Phone::new();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_telesto"))
+        .args(["--listen", "127.0.0.1:0", "--advertise", "127.0.0.1"])
+        .args(["--route", &callee.me.to_string(), "--ports", "37920-37939"])
+        .args(["--dns-server", "127.0.0.1", "--dns-server", "127.0.0.2"])
+        .args(["--dns-server", "127.0.0.3", "--dns-server", "127.0.0.4"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("telesto started with four DNS servers");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!status.success(), "{status}");
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut said).unwrap();
+    assert!(
+        said.contains("--dns-server may be given 3 times at most"),
+        "{said}"
+    );
 }
 
 /// SIGINT stops at once, even with a call up: no drain.
