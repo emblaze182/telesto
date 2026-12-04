@@ -296,6 +296,30 @@ fn a_second_sigterm_stops_at_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SIGINT stops at once, even with a call up: no drain.
+#[test]
+fn sigint_stops_at_once_with_a_call_up() {
+    let dir = records_dir("sigint");
+    let callee = Phone::new();
+    let caller = Phone::new();
+    let mut node = Node::start(callee.me, &dir, 37_700, &["--drain-within", "60"]);
+    let to = "<sip:4100@127.0.0.1>";
+    caller.send(
+        &request("INVITE", &caller, "sigint@test", 1, to, &sdp(40_000)),
+        node.sip,
+    );
+    let incoming = callee.expect("INVITE ").expect("our INVITE to the callee");
+    callee.answer(&incoming, "180 Ringing", "bob", "", node.sip);
+    caller.expect("SIP/2.0 180").expect("ringing");
+
+    node.signal("INT");
+    let status = node
+        .exited_within(Duration::from_secs(2))
+        .expect("SIGINT stops at once");
+    assert!(status.success(), "{status}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// While it runs, telesto says on stderr how its calls stand, every
 /// `--report` seconds, and not only when it exits.
 #[test]

@@ -142,6 +142,9 @@
 //! call at once. A second SIGTERM, or SIGINT, stops at once, without
 //! ending the calls; the call records written so far are still finished.
 
+#![forbid(unsafe_code)]
+
+use nix::sys::signal::{SigSet, Signal};
 use sip_server::{
     bind_udp, names, run_cores, Accept, Admission, Calling, Config, Hold, Protocol, Signals, Stop,
     StreamConfig, Tls,
@@ -624,30 +627,19 @@ fn version_of(text: &str) -> String {
 /// SIGTERM drains the node within `within`, a second one or a SIGINT stops
 /// it at once.
 fn watch_signals(stop: Arc<Stop>, within: Duration) -> std::io::Result<()> {
-    // SAFETY: the set is initialised by sigemptyset before any other use,
-    // and pthread_sigmask and sigwait only read it.
-    let set = unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGTERM);
-        libc::sigaddset(&mut set, libc::SIGINT);
-        let error = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-        if error != 0 {
-            return Err(std::io::Error::from_raw_os_error(error));
-        }
-        set
-    };
+    let mut set = SigSet::empty();
+    set.add(Signal::SIGTERM);
+    set.add(Signal::SIGINT);
+    set.thread_block()?;
     let wait = move || loop {
-        let mut signal = 0;
-        // SAFETY: `set` lives in this closure; `signal` is a valid place.
-        if unsafe { libc::sigwait(&set, &mut signal) } == 0 {
+        if let Ok(signal) = set.wait() {
             return signal;
         }
     };
     std::thread::Builder::new()
         .name("signals".into())
         .spawn(move || {
-            if wait() == libc::SIGINT {
+            if wait() == Signal::SIGINT {
                 eprintln!("telesto: SIGINT: stopping");
                 return stop.now();
             }
@@ -658,7 +650,7 @@ fn watch_signals(stop: Arc<Stop>, within: Duration) -> std::io::Result<()> {
             stop.drain(within);
             let again = wait();
             if !stop.stopped() {
-                let name = if again == libc::SIGINT {
+                let name = if again == Signal::SIGINT {
                     "SIGINT"
                 } else {
                     "SIGTERM again"
