@@ -1539,6 +1539,23 @@ impl<T: Transport> Core<T> {
                 }
                 return self.reply(id, message, 416, b"Unsupported URI Scheme", media);
             }
+            // A `sips:` request whose Contact is not `sips:` uses the URIs
+            // inconsistently: 400 (RFC 5630 5.1.2). Where the Contact
+            // becomes where our requests go: a new call, a re-INVITE, an
+            // UPDATE.
+            if has_scheme(uri, b"sips")
+                && matches!(method, b"INVITE" | b"UPDATE")
+                && message
+                    .header_values(HeaderId::Contact)
+                    .next()
+                    .and_then(uri_of)
+                    .is_some_and(|contact| !has_scheme(contact, b"sips"))
+            {
+                if new_call {
+                    self.call_refused(message, 400, media);
+                }
+                return self.reply(id, message, 400, b"Bad Request", media);
+            }
             let unsupported = unsupported_requires(message);
             if !unsupported.is_empty() {
                 let mut writer = self.response_to(message, 420, b"Bad Extension", None);

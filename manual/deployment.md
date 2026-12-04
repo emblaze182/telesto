@@ -134,9 +134,20 @@ Without `--tcp` and `--tls`, telesto takes no connections, but it still
 opens them toward a route over TCP or TLS.
 
 A call to a `sips:` URI is taken only over TLS; over UDP or TCP it gets
-416. telesto answers it with a `sips:` Contact, and a script sees it as
+416. Its Contact must be `sips:` as well, or it gets 400 (RFC 5630
+5.1.2); so must that of a re-INVITE or UPDATE in its dialog. telesto
+answers it with a `sips:` Contact, and a script sees it as
 `call.secure`. A script dials a `sips:` target over TLS (see
 [Scripting](scripting.md)).
+
+In a `sip:` call over TLS, taken or made, telesto's Contact says
+`;transport=tls`, and so do the Request-URI and To of a `sip:` target
+it dials over TLS. RFC 5630 says a user agent must not use that
+parameter; telesto keeps it on purpose. A `sip:` URI has no other way
+to say TLS: without it, a peer that opens a new connection to telesto's
+Contact for a later request, such as a BYE, would send it over UDP to
+the TLS port. Where a peer must be reached over TLS by the RFC's own
+rules, call it with `sips:`.
 
 Media is protected by SRTP when the caller offers it, with the keys in
 the SDP. Those keys are only as safe as the signalling that carries

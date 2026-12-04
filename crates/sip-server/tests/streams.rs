@@ -1017,6 +1017,101 @@ fn a_sips_request_without_tls_is_refused() {
         .any(|(text, _)| text.starts_with("INVITE sip:4100@198.51.100.20:5060 ")));
 }
 
+/// A `sips:` request whose Contact is not `sips:` uses the URIs
+/// inconsistently and gets 400 (RFC 5630 5.1.2): a new call, and in a
+/// dialog an UPDATE or re-INVITE, whose Contact would become where our
+/// requests go. Neither goes further; with a `sips:` Contact it is taken.
+#[test]
+fn a_sips_request_with_a_sip_contact_gets_400() {
+    let mut h = Harness::new(Protocol::Udp);
+    let from = Flow {
+        protocol: Protocol::Tls,
+        peer: caller(),
+        connection: 20,
+    };
+    let plain = format!("sip:alice@{CALLER};transport=tls");
+    h.stream(
+        invite_with("sips:4100@192.0.2.1", "TLS", &plain).as_bytes(),
+        from,
+    );
+    let first: Vec<String> = h
+        .sent()
+        .iter()
+        .map(|(text, _)| text.lines().next().unwrap().to_owned())
+        .collect();
+    assert_eq!(first, ["SIP/2.0 400 Bad Request"]);
+    assert_eq!(h.core.calls(), 0);
+
+    // A secure call, answered and acknowledged.
+    let invite = invite_with(
+        "sips:4100@192.0.2.1",
+        "TLS",
+        &format!("sips:alice@{CALLER}"),
+    )
+    .replace("z9hG4bKinv", "z9hG4bKinv2")
+    .replace("c1@test", "c2@test");
+    h.stream(invite.as_bytes(), from);
+    let sent = h.sent();
+    let (ours, _) = sent
+        .iter()
+        .find(|(text, _)| text.starts_with("INVITE "))
+        .expect("our INVITE");
+    h.core.receive(
+        response(ours, "200 OK", "b1", SDP).as_bytes(),
+        callee(),
+        h.now,
+        &mut h.media,
+    );
+    let sent = h.sent();
+    let (our_ok, _) = sent
+        .iter()
+        .find(|(text, to)| text.starts_with("SIP/2.0 200") && *to == from)
+        .expect("our 200");
+    let to = header(our_ok, "To").to_owned();
+    h.stream(
+        caller_ack(our_ok, "TLS")
+            .replace("c1@test", "c2@test")
+            .as_bytes(),
+        from,
+    );
+    let in_dialog = |method: &str, cseq: u32, contact: &str| {
+        let body = if method == "INVITE" { SDP } else { "" };
+        let kind = if body.is_empty() {
+            String::new()
+        } else {
+            "Content-Type: application/sdp\r\n".to_owned()
+        };
+        format!(
+            "{method} sips:telesto@192.0.2.1:5071 SIP/2.0\r\n\
+Via: SIP/2.0/TLS {CALLER};branch=z9hG4bK{method}{cseq}\r\nMax-Forwards: 70\r\n\
+From: <sip:alice@192.0.2.10>;tag=a1\r\nTo: {to}\r\nCall-ID: c2@test\r\n\
+CSeq: {cseq} {method}\r\nContact: <{contact}>\r\n{kind}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    for (method, cseq) in [("UPDATE", 2), ("INVITE", 3)] {
+        h.stream(in_dialog(method, cseq, &plain).as_bytes(), from);
+        let sent = h.sent();
+        let first: Vec<&str> = sent
+            .iter()
+            .map(|(text, _)| text.lines().next().unwrap())
+            .collect();
+        assert_eq!(first, ["SIP/2.0 400 Bad Request"], "{method}");
+        assert_eq!(sent[0].1, from, "{method}");
+    }
+    // With a `sips:` Contact, the same is taken.
+    h.stream(
+        in_dialog("UPDATE", 4, &format!("sips:alice@{CALLER}")).as_bytes(),
+        from,
+    );
+    let first: Vec<String> = h
+        .sent()
+        .iter()
+        .map(|(text, _)| text.lines().next().unwrap().to_owned())
+        .collect();
+    assert_eq!(first, ["SIP/2.0 200 OK"]);
+}
+
 /// Our Contact in a refresh keeps its transport: in angle brackets, so
 /// that `;transport=tcp` is the URI's and not the header's (RFC 3261
 /// 20.10).

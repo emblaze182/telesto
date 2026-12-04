@@ -26,7 +26,7 @@ as they are.
 
 | Answer | Why |
 |---|---|
-| 400 | A malformed request, or a dialled user the outgoing INVITE cannot carry as it is |
+| 400 | A malformed request, a call to a `sips:` URI whose Contact is not `sips:` (RFC 5630 5.1.2), or a dialled user the outgoing INVITE cannot carry as it is |
 | 406 | The caller does not accept SDP |
 | 415 | A body that is not SDP |
 | 416 | A scheme other than `sip:`, `sips:` or `tel:`, or a `sips:` URI that did not come over TLS. Such a request would rather fail than go on without TLS, and the caller may not try it again as `sip:` |
