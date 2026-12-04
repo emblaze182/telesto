@@ -6,11 +6,14 @@ cd "$(dirname "$0")"
 
 # Builds and tests run with no network and a read-only project folder.
 # Crates and the advisory database are downloaded first, by `fetch`,
-# whenever Cargo.lock has changed; downloading runs no crate code.
+# whenever Cargo.lock or the fuzz crate's lock has changed; downloading
+# runs no crate code.
 in_net() { docker compose run --rm net "$@"; }
 fetch() {
   in_net sh -c 'cargo fetch --locked && cargo deny fetch'
-  shasum Cargo.lock > .fetched-lock
+  docker compose build -q fuzz
+  docker compose run --rm fuzz-net cargo fetch --locked --manifest-path fuzz/Cargo.toml
+  shasum Cargo.lock fuzz/Cargo.lock > .fetched-lock
 }
 in_docker() {
   shasum -s -c .fetched-lock 2>/dev/null || fetch
@@ -19,7 +22,13 @@ in_docker() {
 
 case "${1:-help}" in
   test)    in_docker cargo test --workspace --all-features ;;
-  lint)    in_docker sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny --log-level error --offline check' ;;
+  lint)
+    in_docker sh -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo deny --log-level error --offline check'
+    # The fuzz targets are outside the workspace: they are built here too,
+    # in their own image, so that a change to the crates cannot break them
+    # unseen.
+    docker compose build -q fuzz
+    docker compose run --rm fuzz cargo check --locked --manifest-path fuzz/Cargo.toml --target-dir /target/fuzz --bins ;;
   fmt)     docker compose run --rm edit cargo fmt --all ;;
   fetch)   fetch ;;
   bench)   in_docker cargo bench --workspace --all-features ;;
@@ -72,10 +81,12 @@ Usage: ./run <command>
 
   test     Run all saved tests
   lint     Check formatting, common mistakes, and dependencies against the
-           RustSec advisories, allowed sources and licences (cargo-deny)
+           RustSec advisories, allowed sources and licences (cargo-deny);
+           and that the fuzz targets build
   fmt      Format the code (the only command that may change the project)
-  fetch    Download crates and the advisory database. Runs by itself when
-           Cargo.lock has changed; run it by hand for fresh advisories
+  fetch    Download crates, the fuzz crate's too, and the advisory
+           database. Runs by itself when a lock file has changed; run it by
+           hand for fresh advisories
   bench    Run all benchmarks
   iouring  Prove io_uring works in the container
   relay-test

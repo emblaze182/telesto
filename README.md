@@ -180,7 +180,7 @@ git clone https://github.com/emblaze182/aoede
 git clone https://github.com/emblaze182/telesto
 cd telesto
 ./run test       all saved tests
-./run lint       formatting, clippy and the dependency checks
+./run lint       formatting, clippy, the dependency checks, and a build of the fuzz targets
 ./run sip-load   load test of the signalling core
 ```
 
