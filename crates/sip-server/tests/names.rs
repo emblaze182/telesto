@@ -586,7 +586,7 @@ fn a_name_dns_never_answers_is_given_up() {
 
 /// Over TLS, each message to a callee says what its certificate must
 /// show: by default a name's domain (RFC 5922), or the domain the
-/// target gives (`tls_name`), or the check it sets; an address target
+/// target gives (`tls_domain`), or the check it sets; an address target
 /// keeps the default unless it sets one.
 #[test]
 fn a_callee_over_tls_says_what_its_certificate_must_show() {
@@ -597,7 +597,7 @@ fn a_callee_over_tls_says_what_its_certificate_must_show() {
         ),
         (
             Target {
-                tls_name: Some("edge.example.net".into()),
+                tls_domain: Some("edge.example.net".into()),
                 ..target("sips:desk@pbx.example.com:5061")
             },
             Some(Expect::Domain("edge.example.net".into())),

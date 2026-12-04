@@ -385,7 +385,7 @@ pub struct Target {
     /// The domain its certificate must name over TLS where it does not
     /// name the target's host (`Check::Domain`): the operator's word for a
     /// peer whose certificate deviates from its name.
-    pub tls_name: Option<String>,
+    pub tls_domain: Option<String>,
 }
 
 impl Target {
@@ -394,7 +394,7 @@ impl Target {
         Self {
             uri: None,
             options,
-            tls_name: None,
+            tls_domain: None,
         }
     }
 
@@ -403,7 +403,7 @@ impl Target {
         Self {
             uri: Some(uri.to_string()),
             options,
-            tls_name: None,
+            tls_domain: None,
         }
     }
 }
@@ -423,7 +423,7 @@ pub enum Check {
     Chain,
     /// That, and the address connected to among its IP addresses.
     Address,
-    /// That, and the target's host, or its `tls_name`, among its SIP
+    /// That, and the target's host, or its `tls_domain`, among its SIP
     /// domain identities (RFC 5922).
     Domain,
 }

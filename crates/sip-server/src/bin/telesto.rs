@@ -63,7 +63,7 @@
 //! target's host among its SIP domains, RFC 5922). Without it, a target
 //! by name is checked by its domain and one by address by its address; the
 //! route keeps `--route-name` or its address. A script may set it per
-//! target, and `tls_name` the domain to check where a certificate
+//! target, and `tls_domain` the domain to check where a certificate
 //! deviates from the name. `--tls-check-in` is what the certificate of a
 //! connection taken must show: `chain` (the default), `address` (the
 //! address it comes from), or `listed`: one of its SIP domains among the

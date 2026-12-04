@@ -24,7 +24,7 @@
 //! | `call.secure` | The call came to a `sips:` URI over TLS |
 //! | `call.caller` | The caller's leg |
 //! | `call:dial(target, ms)` | For a new call: sends it on, as dialed with `call.to` or nothing, or to `"sip:user@address"`, or to a list of them called at once; waits for the answer and gives the leg of the callee that answered first. When none comes, `nil` and why, and the script goes on with the call; with a time, `nil, "timeout"` when it is up, and the callees are given up |
-//! | `call:dial(target, options)` | The same with options for calling in place of the time, for every target: `{ ring = ms, response = ms, connect = ms, names = true, tls = "domain", tls_name = "sip.example.com" }`. A target in a table with its URI first has its own, which come first: `{ "sip:...;transport=tls", ring = ms }`. Each time gives one callee up when it is up; `names` lets a target's host be a name, looked up in DNS; `tls` is what its certificate must show, `"none"`, `"chain"`, `"address"` or `"domain"`, and `tls_name` the domain it must name in place of the host. A list longer than the node takes, or an option that cannot be, is an error of the script |
+//! | `call:dial(target, options)` | The same with options for calling in place of the time, for every target: `{ ring = ms, response = ms, connect = ms, names = true, tls = "domain", tls_domain = "sip.example.com" }`. A target in a table with its URI first has its own, which come first: `{ "sip:...;transport=tls", ring = ms }`. Each time gives one callee up when it is up; `names` lets a target's host be a name, looked up in DNS; `tls` is what its certificate must show, `"none"`, `"chain"`, `"address"` or `"domain"`, and `tls_domain` the domain it must name in place of the host. A list longer than the node takes, or an option that cannot be, is an error of the script |
 //! | `call:start(target, options)` | Starts the call to a target, or a list, and comes back at once; what becomes of the callees comes from `call:wait` |
 //! | `call:giveup(cause)` | Gives the callees up, those called or the one joined |
 //! | `call:answer()` | The node answers the call itself; gives the caller's leg, or `nil` |
@@ -219,7 +219,7 @@ end
 -- Options for calling: times in milliseconds, whether a host may be a
 -- name, and what a certificate must show.
 local TIMES = { ring = true, response = true, connect = true }
-local OPTIONS = { "ring", "response", "connect", "names", "tls", "tls_name" }
+local OPTIONS = { "ring", "response", "connect", "names", "tls", "tls_domain" }
 local CHECKS = { none = true, chain = true, address = true, domain = true }
 
 -- The options named in `given` into `into`. An error at the script's
@@ -239,13 +239,13 @@ local function option_values(given, into, level)
         if not CHECKS[value] then
           error("dial: tls is \"none\", \"chain\", \"address\" or \"domain\"", level)
         end
-      elseif name == "tls_name" then
+      elseif name == "tls_domain" then
         if type(value) ~= "string" or value == "" then
-          error("dial: tls_name is a domain, as \"sip.example.com\"", level)
+          error("dial: tls_domain is a domain, as \"sip.example.com\"", level)
         end
       else
         error("dial: no option '" .. tostring(name)
-          .. "': ring, response, connect, names, tls or tls_name", level)
+          .. "': ring, response, connect, names, tls or tls_domain", level)
       end
       into[name] = value
     end
@@ -666,7 +666,7 @@ impl Script {
                             names: entry.get("names")?,
                             tls: tls.as_deref().and_then(Check::named),
                         },
-                        tls_name: entry.get("tls_name")?,
+                        tls_domain: entry.get("tls_domain")?,
                     });
                 }
                 if let Ok(call) = u64::try_from(call) {

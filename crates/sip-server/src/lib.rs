@@ -2544,11 +2544,11 @@ impl<T: Transport> Core<T> {
     /// own certificate check unless the module gives one.
     fn reached(&self, target: &Target, node: signal::Options) -> Option<Reached> {
         let options = target.options.or(node);
-        let tls_name = target.tls_name.as_deref();
+        let tls_domain = target.tls_domain.as_deref();
         let Some(uri) = &target.uri else {
             let flow = self.route();
             self.advertise(Family::of(flow.peer.ip()))?;
-            let expect = expect_of(target.options.tls, tls_name, None);
+            let expect = expect_of(target.options.tls, tls_domain, None);
             return Some(Reached {
                 user: None,
                 flow,
@@ -2559,7 +2559,7 @@ impl<T: Transport> Core<T> {
         };
         if let Some((user, flow, sips)) = target_of(uri.as_bytes()) {
             self.advertise(Family::of(flow.peer.ip()))?;
-            let expect = expect_of(options.tls, tls_name, None);
+            let expect = expect_of(options.tls, tls_domain, None);
             return Some(Reached {
                 user: Some(user),
                 flow,
@@ -2606,7 +2606,7 @@ impl<T: Transport> Core<T> {
             },
             flow_of,
         );
-        let expect = expect_of(options.tls, tls_name, Some(name.host.as_str()));
+        let expect = expect_of(options.tls, tls_domain, Some(name.host.as_str()));
         let sips = name.sips;
         Some(Reached {
             user: Some(user),
@@ -4745,10 +4745,10 @@ fn flow_of(hop: sip_dns::Hop) -> Flow {
 }
 
 /// What a callee's certificate must show over TLS, as `check` says: the
-/// domain is its `tls_name`, or else its host where that is a name. With
+/// domain is its `tls_domain`, or else its host where that is a name. With
 /// no check, such a domain; for an address with none, the default.
-fn expect_of(check: Option<Check>, tls_name: Option<&str>, host: Option<&str>) -> Option<Expect> {
-    let domain = tls_name
+fn expect_of(check: Option<Check>, tls_domain: Option<&str>, host: Option<&str>) -> Option<Expect> {
+    let domain = tls_domain
         .or(host)
         .map(|domain| Expect::Domain(domain.to_ascii_lowercase().into()));
     match check {

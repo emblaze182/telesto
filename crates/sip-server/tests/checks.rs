@@ -327,9 +327,9 @@ type Case = (
     bool,
 );
 
-fn with_check(uri: &str, check: Option<Check>, tls_name: Option<&str>) -> Target {
+fn with_check(uri: &str, check: Option<Check>, tls_domain: Option<&str>) -> Target {
     Target {
-        tls_name: tls_name.map(str::to_owned),
+        tls_domain: tls_domain.map(str::to_owned),
         ..Target::with(
             uri,
             Options {
@@ -402,10 +402,14 @@ fn a_callee_s_certificate_is_checked_as_its_target_says() {
             true,
         ),
     ];
-    for (index, (names, strange, check, tls_name, reached)) in cases.into_iter().enumerate() {
+    for (index, (names, strange, check, tls_domain, reached)) in cases.into_iter().enumerate() {
         let issuer = if strange { &stranger } else { &pki };
         let callee = TlsCallee::new(issuer, names.clone(), &pki);
-        let target = with_check(&format!("sips:desk@{}", callee.address()), check, tls_name);
+        let target = with_check(
+            &format!("sips:desk@{}", callee.address()),
+            check,
+            tls_domain,
+        );
         let node = Node::start(
             Some(pki.tls()),
             Accept::Chain,
@@ -415,7 +419,7 @@ fn a_callee_s_certificate_is_checked_as_its_target_says() {
         );
         let _caller = node.call();
         let first = callee.first();
-        let case = format!("{names:?} {check:?} {tls_name:?}");
+        let case = format!("{names:?} {check:?} {tls_domain:?}");
         if reached {
             assert!(
                 first

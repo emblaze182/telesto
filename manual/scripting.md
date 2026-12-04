@@ -230,7 +230,7 @@ And how a target is reached:
 |---|---|
 | `names` | `true` lets the target's host be a name, looked up in DNS; `false` does not. See [Names](options.md#names) |
 | `tls` | What the target's certificate must show over TLS: `"none"`, `"chain"`, `"address"` or `"domain"`. See [What a certificate must show](options.md#what-a-certificate-must-show) |
-| `tls_name` | The domain the certificate must name, where it names another than the target's host. It means `tls = "domain"` unless `tls` or `--tls-check-out` says otherwise |
+| `tls_domain` | The domain the certificate must name, where it names another than the target's host. It means `tls = "domain"` unless `tls` or `--tls-check-out` says otherwise |
 
 Options in a table in place of the time hold for every target of the
 call; a target in a table with its URI first has its own, which come
@@ -249,7 +249,7 @@ call:dial({
 call:dial(call.to, { ring = 20000 })
 
 -- By name, its certificate naming the provider's domain.
-call:dial({ "sips:desk@sip.example.com", names = true, tls_name = "example.com" })
+call:dial({ "sips:desk@sip.example.com", names = true, tls_domain = "example.com" })
 ```
 
 A target by name goes to each address its name has in turn, each with
@@ -262,7 +262,7 @@ of these gives one target up; `dial` returns when none is left, with
 why of the last. A list longer than `--most-targets`, an option of
 another name, and a time that is not a whole number above 0 are errors
 of the script, at its line. So are a `names` that is not `true` or
-`false`, a `tls` of another value, and a `tls_name` that is not a
+`false`, a `tls` of another value, and a `tls_domain` that is not a
 domain.
 
 `bridge` returns two values:

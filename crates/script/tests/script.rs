@@ -401,8 +401,8 @@ fn shown(target: &Target) -> String {
     if let Some(tls) = target.options.tls {
         options.push(format!("tls={tls:?}"));
     }
-    if let Some(name) = &target.tls_name {
-        options.push(format!("tls_name={name}"));
+    if let Some(name) = &target.tls_domain {
+        options.push(format!("tls_domain={name}"));
     }
     match options.is_empty() {
         true => uri,
@@ -1480,7 +1480,7 @@ fn a_script_switches_names_and_certificate_checks() {
           call:dial({
             "sip:a@peer.example.com",
             { "sips:b@192.0.2.32", tls = "chain", names = false },
-            { "sips:c@sbc.example.net", tls_name = "edge.example.net" },
+            { "sips:c@sbc.example.net", tls_domain = "edge.example.net" },
           }, { names = true, tls = "domain" })
         end
     "#,
@@ -1491,7 +1491,7 @@ fn a_script_switches_names_and_certificate_checks() {
             42,
             "sip:a@peer.example.com{names=true,tls=Domain} \
              sips:b@192.0.2.32{names=false,tls=Chain} \
-             sips:c@sbc.example.net{names=true,tls=Domain,tls_name=edge.example.net}"
+             sips:c@sbc.example.net{names=true,tls=Domain,tls_domain=edge.example.net}"
                 .into()
         )]
     );
@@ -1541,8 +1541,12 @@ fn wrong_options_and_too_many_targets_are_errors_of_the_script() {
             "tls is \"none\", \"chain\", \"address\" or \"domain\"",
         ),
         (
-            "call:dial({ { 'sips:a@192.0.2.31', tls_name = '' } })",
-            "tls_name is a domain",
+            "call:dial({ { 'sips:a@192.0.2.31', tls_domain = '' } })",
+            "tls_domain is a domain",
+        ),
+        (
+            "call:dial({ { 'sips:a@192.0.2.31', tls_name = 'example.com' } })",
+            "no option 'tls_name'",
         ),
         (
             "call:dial({ 'sip:a@192.0.2.31', 'sip:b@192.0.2.32', ring = 100 })",
