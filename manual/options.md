@@ -77,6 +77,7 @@ check the certificate fails does not use it.
 | `--names-out on\|off` | `off` | Lets a target's host be a name, looked up in DNS |
 | `--names-in on\|off` | `off` | Looks up the names in requests that come to the node, where its answers and later requests go |
 | `--dns-server ADDRESS` | those of `/etc/resolv.conf` | A DNS server, as an IP address with port 53 or its own port. Repeat it for more, up to three |
+| `--dns-cache N` | `1000` | The most DNS answers kept, one for each name and record type; 16 at least |
 
 With `--names-out on`, a target such as `sip:desk@pbx.example.com` is
 looked up as RFC 3263 says: NAPTR, then SRV, then A and AAAA. Each
@@ -101,12 +102,20 @@ Contact where it is one, else the address the request came from.
 
 Every answer is kept in memory for its TTL. An expired one is asked
 again when it is next used, and while that answer is not back, the old
-one serves for up to a day (RFC 8767). At most 10,000 answers are kept,
-one for each name and record type; once that many are held, the eighth
-that expires soonest is let go at once. Nothing is looked up ahead of a
+one serves for up to a day (RFC 8767). Nothing is looked up ahead of a
 call. A DNS server that does not answer within a second gives way to
 the next; a question no server answers within five seconds has failed.
 DNSSEC is not checked.
+
+At most `--dns-cache` answers are kept; once that many are held, the
+eighth that expires soonest is let go at once. The limit reserves no
+memory: an answer takes about 300 bytes while it is kept, so 20 names
+take about 6 KB and a full cache of 1,000 about 340 KB. A name with its
+port takes one answer for each address family; one without takes
+several (NAPTR, an SRV for each transport, the addresses of each
+target), 8 for a name with two servers. Leave room for the lookups in
+progress: a cache smaller than they need lets their own answers go and
+asks again until the call gives up.
 
 ## Cores
 

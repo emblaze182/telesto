@@ -51,7 +51,7 @@ pub struct Limits {
     /// How long a refresh is waited for before the expired answer serves:
     /// 1.8 s (RFC 8767 5).
     pub wait: Duration,
-    /// The most entries held: 10,000.
+    /// The most entries held, one for each name and record type: 1,000.
     pub most_names: usize,
 }
 
@@ -63,7 +63,7 @@ impl Default for Limits {
             stale_for: Duration::from_secs(86_400),
             recheck: Duration::from_secs(30),
             wait: Duration::from_millis(1_800),
-            most_names: 10_000,
+            most_names: 1_000,
         }
     }
 }

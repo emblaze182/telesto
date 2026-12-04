@@ -556,11 +556,17 @@ fn what_a_name_costs() {
     let _turn = ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Under the cache's bound (`Limits::most_names`, 10,000 entries),
-    // which an SRV name takes two of.
+    // Under the cache's bound, set here to 10,000 entries, which an SRV
+    // name takes two of.
     const NAMES: usize = 4_000;
     for srv in [false, true] {
-        let names = Names::detached(Limits::default(), false);
+        let names = Names::detached(
+            Limits {
+                most_names: 10_000,
+                ..Limits::default()
+            },
+            false,
+        );
         // One first, so what grows once has grown.
         cache(
             &names,
@@ -585,6 +591,33 @@ fn what_a_name_costs() {
             if srv { "SRV and A" } else { "A" },
             (live() - base) / NAMES as isize
         );
+    }
+    // The whole cache: a few names, and full at a bound of 1,000 (the
+    // default) and 10,000, every answer one address of a name with its
+    // port.
+    for (what, count, bound) in [
+        ("20 names", 20, Limits::default().most_names),
+        ("full at 1,000", 1_000, 1_000),
+        ("full at 10,000", 10_000, 10_000),
+    ] {
+        let base = live();
+        let names = Names::detached(
+            Limits {
+                most_names: bound,
+                ..Limits::default()
+            },
+            false,
+        );
+        for at in 0..count {
+            cache(
+                &names,
+                &format!("host{at}.example.net"),
+                None,
+                "198.51.100.1",
+            );
+        }
+        assert_eq!(names.len(), count);
+        println!("the cache, {what}: {} bytes", live() - base);
     }
     // One look in the cache, as a dial makes: a name with its port, and
     // one by SRV.

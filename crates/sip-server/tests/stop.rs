@@ -296,6 +296,59 @@ fn a_second_sigterm_stops_at_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// How many DNS answers the cache keeps is the program's to set: the start
+/// line says it, with the servers; too few for one lookup's questions is
+/// refused.
+#[test]
+fn the_dns_cache_is_the_programs_to_size() {
+    use std::io::BufRead;
+    let dir = records_dir("dns-cache");
+    let callee = Phone::new();
+    let mut node = Node::start_with(
+        callee.me,
+        &dir,
+        37_900,
+        &["--dns-cache", "200", "--dns-server", "127.0.0.1:5353"],
+        Stdio::piped(),
+    );
+    let stderr = node.child.stderr.take().unwrap();
+    let (lines, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = lines.send(line);
+        }
+    });
+    let line = loop {
+        match seen.recv_timeout(Duration::from_secs(5)) {
+            Ok(line) if line.starts_with("telesto: DNS ") => break line,
+            Ok(_) => {}
+            Err(_) => panic!("no DNS line at the start"),
+        }
+    };
+    assert!(line.contains("127.0.0.1:5353"), "{line}");
+    assert!(line.contains("at most 200 answers"), "{line}");
+    node.signal("TERM");
+    assert!(node.exited_within(Duration::from_secs(5)).is_some());
+
+    for value in ["0", "15", "lots"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_telesto"))
+            .args(["--listen", "127.0.0.1:0", "--advertise", "127.0.0.1"])
+            .args(["--route", &callee.me.to_string(), "--dns-cache", value])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "--dns-cache {value}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            said.contains("--dns-cache wants a number of answers, 16 at least"),
+            "--dns-cache {value}: {said}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// SIGINT stops at once, even with a call up: no drain.
 #[test]
 fn sigint_stops_at_once_with_a_call_up() {

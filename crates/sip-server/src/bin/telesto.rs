@@ -17,6 +17,7 @@
 //!            [--tls-cert FILE --tls-key FILE --tls-ca FILE]
 //!            [--route-name NAME] [--max-connections 1024] [--tls-resume 3600]
 //!            [--names-out off|on] [--names-in off|on] [--dns-server ADDRESS]
+//!            [--dns-cache 1000]
 //!            [--tls-check-out none|chain|address|domain]
 //!            [--tls-check-in chain|address|listed] [--tls-accept DOMAIN]
 //!            [--drain-within 25] [--report 60]
@@ -50,9 +51,11 @@
 //! connection is gone, and a Via whose response cannot reach the address
 //! it came from (RFC 3263 5). Off by default. Every answer is kept for its
 //! TTL, in memory; one whose refresh fails serves up to a day past it
-//! (RFC 8767). The DNS servers are those of `/etc/resolv.conf`, or each
-//! `--dns-server`, an address with port 53 or its own. DNSSEC is not
-//! checked.
+//! (RFC 8767). At most `--dns-cache` answers are kept (1,000; 16 at
+//! least), one for each name and record type; once that many are held,
+//! the eighth that expires soonest goes. The DNS servers are those of
+//! `/etc/resolv.conf`, or each `--dns-server`, an address with port 53 or
+//! its own. DNSSEC is not checked.
 //!
 //! **Certificates.** `--tls-check-out` is what a callee's certificate must
 //! show over TLS, beside a chain to `--tls-ca`: `none` (encryption only),
@@ -197,6 +200,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     let (mut tls_cert, mut tls_key, mut tls_ca, mut route_name) = (None, None, None, None);
     let mut tls_resume = sip_server::streams::RESUME_FOR;
     let mut dns_servers: Vec<SocketAddr> = Vec::new();
+    let mut dns_cache = sip_dns::Limits::default().most_names;
     let mut tls_check_in = None;
     let mut tls_accept: Vec<String> = Vec::new();
     let mut drain_within = Duration::from_secs(25);
@@ -255,6 +259,15 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(address) => address,
                 Err(_) => SocketAddr::new(value.parse()?, 53),
             }),
+            "--dns-cache" => {
+                dns_cache = value
+                    .parse()
+                    .ok()
+                    .filter(|&answers| answers >= LEAST_DNS_CACHE)
+                    .ok_or(format!(
+                        "--dns-cache wants a number of answers, {LEAST_DNS_CACHE} at least"
+                    ))?;
+            }
             "--tls-check-out" => {
                 calling.options.tls = Some(
                     signal::Check::named(&value)
@@ -370,9 +383,20 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     let stop = Arc::new(Stop::new());
     watch_signals(stop.clone(), drain_within)?;
     // Its worker is a thread, so after the signals are set.
+    let dns_line = format!(
+        "telesto: DNS {}, at most {dns_cache} answers kept",
+        dns_servers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
     config.calling.names = Some(names::Names::start(
         dns_servers,
-        Default::default(),
+        sip_dns::Limits {
+            most_names: dns_cache,
+            ..Default::default()
+        },
         streams.tls.is_some(),
     )?);
     let (relay, events) = media_relay::Relay::start(media_relay::Config {
@@ -393,6 +417,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(tls) = streams.tls_listen {
         eprintln!("telesto: TLS on {tls}");
     }
+    eprintln!("{dns_line}");
     let buffer = sip_server::size_receive_buffer(&sockets[0])?;
     eprintln!("telesto: receive buffer {} KB", buffer / 1024);
     if buffer < sip_server::RECEIVE_BUFFER {
@@ -661,6 +686,12 @@ fn watch_signals(stop: Arc<Stop>, within: Duration) -> std::io::Result<()> {
         })?;
     Ok(())
 }
+
+/// The fewest DNS answers the cache may be held to. One name's lookup can
+/// ask about 8 questions (NAPTR, the SRV of three transports, A and AAAA
+/// of two targets), each answer an entry; a cache smaller than the lookups
+/// in progress lets their own answers go and asks again until they give up.
+const LEAST_DNS_CACHE: usize = 16;
 
 /// `ADDRESS`, `udp:ADDRESS`, `tcp:ADDRESS` or `tls:ADDRESS`.
 fn parse_route(value: &str) -> Result<(Protocol, SocketAddr), Box<dyn std::error::Error>> {

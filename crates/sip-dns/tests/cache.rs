@@ -274,18 +274,21 @@ fn at_the_bound_an_eighth_goes_among_equals_and_never_one_asked() {
 #[test]
 #[ignore]
 fn what_an_answer_costs_at_the_bound() {
-    const HELD: usize = 10_000;
     const MORE: usize = 50_000;
-    let names: Vec<Key> = (0..HELD + MORE)
+    let names: Vec<Key> = (0..10_000 + MORE)
         .map(|index| key(&format!("host-{index}.example.net")))
         .collect();
-    for (what, most_names) in [("below the bound", HELD + MORE), ("at the bound", HELD)] {
+    for (what, held, most_names) in [
+        ("below the bound", 10_000, 10_000 + MORE),
+        ("at a bound of 10,000", 10_000, 10_000),
+        ("at a bound of 1,000", 1_000, 1_000),
+    ] {
         let mut cache = Cache::new(Limits {
             most_names,
             ..Limits::default()
         });
         let t0 = Instant::now();
-        for (index, name) in names[..HELD].iter().enumerate() {
+        for (index, name) in names[..held].iter().enumerate() {
             cache.answered(name, records(60 + index as u32 % 3_600), t0);
         }
         // (count, total, longest, over 50 µs) of the answers that made
@@ -293,7 +296,7 @@ fn what_an_answer_costs_at_the_bound() {
         let mut made_way = (0u32, Duration::ZERO, Duration::ZERO, 0u32);
         let mut rest = made_way;
         let start = Instant::now();
-        for (index, name) in names[HELD..].iter().enumerate() {
+        for (index, name) in names[held..held + MORE].iter().enumerate() {
             let before = cache.len();
             let one = Instant::now();
             cache.answered(name, records(60 + index as u32 % 3_600), t0);
