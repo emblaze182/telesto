@@ -32,6 +32,19 @@
 //!   and only that one's failure is reported.
 //! - **TLS** (`rustls` on `ring`) is TLS 1.3 only, and mutual: both ends
 //!   show a certificate, checked against the same roots.
+//! - **What a certificate must show** (`Expect`) comes with a message
+//!   from the core (`Transport::send_checked`): nothing, a chain to our
+//!   roots, that and the address, or that and a domain as RFC 5922 names
+//!   one (`identity`). A message without one that opens a connection, or
+//!   finds one by its address, expects the route's name (`Tls::names`)
+//!   or the address; one sent on the connection its dialog was made on
+//!   expects nothing new. A connection of ours keeps every expectation it
+//!   carried, all checked when its handshake ends, and a new one at once
+//!   on a connection already open: a connection one fails on is not
+//!   used, and the peer counts as failed for that message. Where two
+//!   targets share an address, they share its connection, which carries
+//!   only what its certificate shows for both. A connection taken is
+//!   checked as `StreamConfig::accept` says.
 //! - **Resumption** with TLS 1.3 tickets, always with a new key exchange
 //!   (`psk_dhe_ke`, the only mode `rustls` takes), for at most the
 //!   `resume_for` given to `Tls` (an hour by default, `RESUME_FOR`): ticket
@@ -43,7 +56,7 @@
 //!   has ended or no longer leads to the roots is closed: a resumed session
 //!   never outlives its peer's certificate.
 
-use crate::{Flow, Protocol};
+use crate::{identity, Flow, Protocol};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Interest, Registry, Token};
 use rustls::pki_types::pem::PemObject;
@@ -65,6 +78,36 @@ const FIRST_CONNECTION: u64 = 16;
 const READ_PER_TURN: usize = 256 * 1024;
 const READ_CHUNK: usize = 16 * 1024;
 
+/// What a certificate must show, on a connection we open over TLS.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Expect {
+    /// Anything: the connection is encrypted, no more.
+    Nothing,
+    /// A chain to our roots that holds now, for a server (RFC 5280).
+    Chain,
+    /// That, and the address we connect to among its IP addresses.
+    Address,
+    /// That, and this domain among its SIP domain identities (RFC 5922
+    /// 7.3): a target's host as written, or a name the operator gives.
+    Domain(Box<str>),
+    /// That, and this name, as TLS clients check a server's: the route's
+    /// name (`Tls::names`).
+    Named(ServerName<'static>),
+}
+
+/// What a certificate must show, on a connection taken over TLS.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Accept {
+    /// A chain to our roots that holds now, for a client.
+    #[default]
+    Chain,
+    /// That, and the address it connects from among its IP addresses.
+    Address,
+    /// That, and one of these among its SIP domain identities (RFC 5922
+    /// 7.4).
+    Listed(Vec<String>),
+}
+
 /// Settings for a core's streams.
 #[derive(Clone)]
 pub struct StreamConfig {
@@ -79,6 +122,8 @@ pub struct StreamConfig {
     pub max_unsent: usize,
     pub open_within: Duration,
     pub idle: Duration,
+    /// What the certificate of a connection taken over TLS must show.
+    pub accept: Accept,
 }
 
 impl Default for StreamConfig {
@@ -91,6 +136,7 @@ impl Default for StreamConfig {
             max_unsent: 4 << 20,
             open_within: Duration::from_secs(10),
             idle: Duration::from_secs(3600),
+            accept: Accept::Chain,
         }
     }
 }
@@ -123,14 +169,117 @@ pub const RESUME_FOR: Duration = Duration::from_secs(3_600);
 #[derive(Clone)]
 pub struct Tls {
     pub server: Arc<rustls::ServerConfig>,
+    /// For connections we open: the server's name checked in the
+    /// handshake (`Expect::Address`, `Expect::Named`); its chain only,
+    /// the rest after (`Expect::Chain`, `Expect::Domain`); nothing
+    /// (`Expect::Nothing`).
     pub client: Arc<rustls::ClientConfig>,
-    /// The checks of the two configurations, run again on a resumed
-    /// session's stored certificate.
+    client_chain: Arc<rustls::ClientConfig>,
+    client_any: Arc<rustls::ClientConfig>,
+    /// The check of connections taken, run again on a resumed session's
+    /// stored certificate.
     client_check: Arc<dyn rustls::server::danger::ClientCertVerifier>,
-    server_check: Arc<rustls::client::WebPkiServerVerifier>,
+    roots: Arc<rustls::RootCertStore>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
     /// The name to check on a peer's certificate when we connect to its
-    /// address; any other address is checked as an IP address.
+    /// address and the core set no expectation for it: the route's.
     pub names: Vec<(SocketAddr, ServerName<'static>)>,
+}
+
+/// The handshake's own check of a server we connect to: its chain to our
+/// roots, for a server, or nothing at all. What else it must show is
+/// checked once the handshake is over (`Tls::holds`).
+#[derive(Debug)]
+struct ChainOnly {
+    roots: Arc<rustls::RootCertStore>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    nothing: bool,
+}
+
+impl rustls::client::danger::ServerCertVerifier for ChainOnly {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _name: &ServerName<'_>,
+        _ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if !self.nothing
+            && !chain_holds(&self.roots, &self.provider, end_entity, intermediates, now)
+        {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signed: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            certificate,
+            signed,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signed: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            certificate,
+            signed,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Whether `end_entity` leads to `roots` through `intermediates` and
+/// holds at `now`, for a server.
+fn chain_holds(
+    roots: &rustls::RootCertStore,
+    provider: &rustls::crypto::CryptoProvider,
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    now: rustls::pki_types::UnixTime,
+) -> bool {
+    let Ok(certificate) = webpki::EndEntityCert::try_from(end_entity) else {
+        return false;
+    };
+    certificate
+        .verify_for_usage(
+            provider.signature_verification_algorithms.all,
+            &roots.roots,
+            intermediates,
+            now,
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .is_ok()
+}
+
+/// Whether `end_entity` names `name`, as TLS clients check a server's
+/// name: an IP address among its addresses, a DNS name among its names.
+fn names(end_entity: &CertificateDer<'_>, name: &ServerName<'_>) -> bool {
+    webpki::EndEntityCert::try_from(end_entity)
+        .is_ok_and(|certificate| certificate.verify_is_valid_for_subject_name(name).is_ok())
 }
 
 impl Tls {
@@ -163,6 +312,7 @@ impl Tls {
             store.add(root).map_err(|error| invalid(&error))?;
         }
         let store = Arc::new(store);
+        let roots = store.clone();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let client_check = rustls::server::WebPkiClientVerifier::builder_with_provider(
             store.clone(),
@@ -193,54 +343,137 @@ impl Tls {
                 rustls::TicketRotator::new(half, ticket_keys).map_err(|error| invalid(&error))?,
             );
         }
-        let mut client = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(tls13)
-            .map_err(|error| invalid(&error))?
-            .with_webpki_verifier(server_check.clone())
-            .with_client_auth_cert(chain, key)
-            .map_err(|error| invalid(&error))?;
-        if half == 0 {
-            client.resumption = rustls::client::Resumption::disabled();
-        }
+        let client_with = |verifier: Option<ChainOnly>| -> io::Result<rustls::ClientConfig> {
+            let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(tls13)
+                .map_err(|error| invalid(&error))?;
+            let builder = match verifier {
+                Some(verifier) => builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(verifier)),
+                None => builder.with_webpki_verifier(server_check.clone()),
+            };
+            let mut client = builder
+                .with_client_auth_cert(chain.clone(), key.clone_key())
+                .map_err(|error| invalid(&error))?;
+            if half == 0 {
+                client.resumption = rustls::client::Resumption::disabled();
+            }
+            Ok(client)
+        };
+        let client = client_with(None)?;
+        let client_chain = client_with(Some(ChainOnly {
+            roots: roots.clone(),
+            provider: provider.clone(),
+            nothing: false,
+        }))?;
+        let client_any = client_with(Some(ChainOnly {
+            roots: roots.clone(),
+            provider: provider.clone(),
+            nothing: true,
+        }))?;
         Ok(Self {
             server: Arc::new(server),
             client: Arc::new(client),
+            client_chain: Arc::new(client_chain),
+            client_any: Arc::new(client_any),
             client_check,
-            server_check,
+            roots,
+            provider,
             names: Vec::new(),
         })
     }
 
-    /// Whether a resumed session's stored certificate holds now: valid at
-    /// this time, and leading to our roots, as when it was first checked.
-    fn still_valid(&self, tls: &rustls::Connection, peer: SocketAddr) -> bool {
-        let now = rustls::pki_types::UnixTime::now();
-        let Some((end_entity, intermediates)) = tls
-            .peer_certificates()
-            .and_then(|chain| chain.split_first())
-        else {
-            return false;
+    /// What a server's certificate at `peer` must show where the core
+    /// set nothing: the route's name if it is the route, else its
+    /// address.
+    fn default_expect(&self, peer: SocketAddr) -> Expect {
+        self.names
+            .iter()
+            .find(|(address, _)| *address == peer)
+            .map_or(Expect::Address, |(_, name)| Expect::Named(name.clone()))
+    }
+
+    /// The configuration and server name a connection to `peer` opens
+    /// with, for `expect`: the name is also what the peer is told it is
+    /// called (SNI), a domain's where there is one (RFC 5922 7.8).
+    fn client_for(
+        &self,
+        expect: &Expect,
+        peer: SocketAddr,
+    ) -> (Arc<rustls::ClientConfig>, ServerName<'static>) {
+        let address = ServerName::IpAddress(peer.ip().into());
+        match expect {
+            Expect::Nothing => (self.client_any.clone(), address),
+            Expect::Chain => (self.client_chain.clone(), address),
+            Expect::Address => (self.client.clone(), address),
+            Expect::Named(name) => (self.client.clone(), name.clone()),
+            Expect::Domain(domain) => (
+                self.client_chain.clone(),
+                ServerName::try_from(domain.to_string()).unwrap_or(address),
+            ),
+        }
+    }
+
+    /// Whether a server's certificate shows what `expect` asks, `chained`
+    /// where the handshake has checked its chain already.
+    fn holds(
+        &self,
+        expect: &Expect,
+        certificates: &[CertificateDer<'_>],
+        peer: SocketAddr,
+        chained: bool,
+    ) -> bool {
+        let Some((end_entity, intermediates)) = certificates.split_first() else {
+            return matches!(expect, Expect::Nothing);
         };
-        match tls {
-            rustls::Connection::Server(_) => self
-                .client_check
-                .verify_client_cert(end_entity, intermediates, now)
-                .is_ok(),
-            rustls::Connection::Client(_) => {
-                use rustls::client::danger::ServerCertVerifier;
-                self.server_check
-                    .verify_server_cert(end_entity, intermediates, &self.name_for(peer), &[], now)
-                    .is_ok()
+        let now = rustls::pki_types::UnixTime::now();
+        let chain =
+            || chained || chain_holds(&self.roots, &self.provider, end_entity, intermediates, now);
+        match expect {
+            Expect::Nothing => true,
+            Expect::Chain => chain(),
+            Expect::Address => {
+                chain() && names(end_entity, &ServerName::IpAddress(peer.ip().into()))
+            }
+            Expect::Named(name) => chain() && names(end_entity, name),
+            Expect::Domain(domain) => {
+                chain() && identity::is_for(&identity::sip_domains(end_entity), domain)
             }
         }
     }
 
-    fn name_for(&self, peer: SocketAddr) -> ServerName<'static> {
-        self.names
-            .iter()
-            .find(|(address, _)| *address == peer)
-            .map(|(_, name)| name.clone())
-            .unwrap_or(ServerName::IpAddress(peer.ip().into()))
+    /// Whether a client's certificate shows what `accept` asks,
+    /// `chained` where the handshake has checked its chain already.
+    fn accepts(
+        &self,
+        accept: &Accept,
+        certificates: &[CertificateDer<'_>],
+        peer: SocketAddr,
+        chained: bool,
+    ) -> bool {
+        let Some((end_entity, intermediates)) = certificates.split_first() else {
+            return false;
+        };
+        let now = rustls::pki_types::UnixTime::now();
+        if !chained
+            && self
+                .client_check
+                .verify_client_cert(end_entity, intermediates, now)
+                .is_err()
+        {
+            return false;
+        }
+        match accept {
+            Accept::Chain => true,
+            Accept::Address => names(end_entity, &ServerName::IpAddress(peer.ip().into())),
+            Accept::Listed(domains) => {
+                let named = identity::sip_domains(end_entity);
+                domains
+                    .iter()
+                    .any(|domain| identity::is_for(&named, domain))
+            }
+        }
     }
 }
 
@@ -344,9 +577,14 @@ struct Connection {
     connecting: bool,
     /// We opened it, to `peer` as a flow named it.
     ours: bool,
-    /// TLS: through its handshake, and a resumed session's certificate
-    /// checked again.
+    /// TLS: through its handshake, and its certificate checked for what
+    /// is expected of it.
     checked: bool,
+    /// TLS, ours: what its certificate must show, for each use it was
+    /// opened or taken for.
+    expects: Vec<Expect>,
+    /// TLS, ours: the handshake checked the server's chain itself.
+    chained: bool,
     opened_at: Instant,
     active_at: Instant,
 }
@@ -595,6 +833,8 @@ impl Streams {
                 connecting,
                 ours: connecting,
                 checked: false,
+                expects: Vec::new(),
+                chained: false,
                 opened_at: self.now,
                 active_at: self.now,
             },
@@ -608,18 +848,27 @@ impl Streams {
     }
 
     /// Opens a connection to `peer` over `protocol`.
-    fn open(&mut self, protocol: Protocol, peer: SocketAddr) -> Option<u64> {
+    fn open(
+        &mut self,
+        protocol: Protocol,
+        peer: SocketAddr,
+        expect: Option<&Expect>,
+    ) -> Option<u64> {
         if self.ours >= self.config.max_connections {
             self.stats.dropped += 1;
             return None;
         }
+        let mut opened_for = None;
         let tls = match protocol {
             Protocol::Tls => {
                 let Some(tls) = &self.config.tls else {
                     self.stats.dropped += 1;
                     return None;
                 };
-                match rustls::ClientConnection::new(tls.client.clone(), tls.name_for(peer)) {
+                let wanted = expect.cloned().unwrap_or_else(|| tls.default_expect(peer));
+                let (config, name) = tls.client_for(&wanted, peer);
+                opened_for = Some(wanted);
+                match rustls::ClientConnection::new(config, name) {
                     Ok(connection) => Some(rustls::Connection::from(connection)),
                     Err(_) => {
                         self.stats.failed += 1;
@@ -634,7 +883,41 @@ impl Streams {
             return None;
         };
         self.stats.opened += 1;
-        self.add(socket, protocol, peer, tls, true)
+        let id = self.add(socket, protocol, peer, tls, true)?;
+        if let (Some(expect), Some(connection)) = (opened_for, self.connections.get_mut(&id)) {
+            // The chain is the handshake's to check, but for `Nothing`.
+            connection.chained = expect != Expect::Nothing;
+            connection.expects.push(expect);
+        }
+        Some(id)
+    }
+
+    /// Whether connection `id` may carry a message that expects `wanted`
+    /// of its certificate: a connection of ours over TLS checks it now, or
+    /// when its handshake ends; any other may.
+    fn may_carry(&mut self, id: u64, wanted: &Expect) -> bool {
+        let (Some(tls), Some(connection)) =
+            (self.config.tls.as_ref(), self.connections.get_mut(&id))
+        else {
+            return true;
+        };
+        if !connection.ours || connection.tls.is_none() || connection.expects.contains(wanted) {
+            return true;
+        }
+        if !connection.checked {
+            connection.expects.push(wanted.clone());
+            return true;
+        }
+        let certificates = connection
+            .tls
+            .as_ref()
+            .and_then(|tls| tls.peer_certificates())
+            .unwrap_or_default();
+        if !tls.holds(wanted, certificates, connection.peer, false) {
+            return false;
+        }
+        connection.expects.push(wanted.clone());
+        true
     }
 
     /// Whether a connection to `flow`'s address over its protocol is
@@ -649,16 +932,35 @@ impl Streams {
     /// Queues `bytes` for `flow`, on its connection or another to the same
     /// address, or a new one (see the module's notes).
     pub(crate) fn send(&mut self, bytes: &[u8], flow: Flow) {
-        let found = Some(flow.connection)
-            .filter(|id| {
-                self.connections
-                    .get(id)
-                    .is_some_and(|connection| connection.protocol == flow.protocol)
-            })
-            .or_else(|| self.by_peer.get(&(flow.protocol, flow.peer)).copied());
-        let Some(id) = found.or_else(|| self.open(flow.protocol, flow.peer)) else {
+        self.send_checked(bytes, flow, None);
+    }
+
+    /// Sends `bytes` to `flow`, on a connection whose certificate shows
+    /// what `expect` asks, over TLS; without `expect`, as the module
+    /// notes say.
+    pub(crate) fn send_checked(&mut self, bytes: &[u8], flow: Flow, expect: Option<&Expect>) {
+        let explicit = Some(flow.connection).filter(|id| {
+            self.connections
+                .get(id)
+                .is_some_and(|connection| connection.protocol == flow.protocol)
+        });
+        let found = explicit.or_else(|| self.by_peer.get(&(flow.protocol, flow.peer)).copied());
+        let Some(id) = found.or_else(|| self.open(flow.protocol, flow.peer, expect)) else {
             return self.failed(flow.protocol, flow.peer);
         };
+        let wanted = match (expect, explicit, &self.config.tls) {
+            (Some(expect), _, _) => Some(expect.clone()),
+            (None, None, Some(tls)) if flow.protocol == Protocol::Tls => {
+                Some(tls.default_expect(flow.peer))
+            }
+            _ => None,
+        };
+        if let Some(wanted) = wanted.filter(|_| flow.protocol == Protocol::Tls) {
+            if !self.may_carry(id, &wanted) {
+                self.stats.dropped += 1;
+                return self.failed(flow.protocol, flow.peer);
+            }
+        }
         let max = self.config.max_unsent;
         let Some(connection) = self.connections.get_mut(&id) else {
             return;
@@ -764,16 +1066,30 @@ impl Streams {
             if let Some(tls) = connection.tls.as_ref().filter(|tls| !tls.is_handshaking()) {
                 if !connection.checked {
                     connection.checked = true;
-                    if tls.handshake_kind() == Some(rustls::HandshakeKind::Resumed) {
-                        let valid = self
-                            .config
-                            .tls
-                            .as_ref()
-                            .is_some_and(|config| config.still_valid(tls, connection.peer));
-                        if !valid {
-                            self.close(id, Close::Failed);
-                            continue;
+                    // A resumed session's stored certificate is checked
+                    // again in full: neither end saw it in this handshake.
+                    let resumed = tls.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
+                    let certificates = tls.peer_certificates().unwrap_or_default();
+                    let holds = self.config.tls.as_ref().is_some_and(|config| {
+                        if connection.ours {
+                            let chained = connection.chained && !resumed;
+                            connection.expects.iter().all(|expect| {
+                                config.holds(expect, certificates, connection.peer, chained)
+                            })
+                        } else {
+                            config.accepts(
+                                &self.config.accept,
+                                certificates,
+                                connection.peer,
+                                !resumed,
+                            )
                         }
+                    });
+                    if !holds {
+                        self.close(id, Close::Failed);
+                        continue;
+                    }
+                    if resumed {
                         self.stats.resumed += 1;
                     }
                 }

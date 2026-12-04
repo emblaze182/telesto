@@ -378,6 +378,14 @@ impl<F: Copy> Dialogs<F> {
         Some(self.get(id)?.flow)
     }
 
+    /// Where messages for the dialog go from now on: as where its peer's
+    /// name is found by DNS.
+    pub fn set_flow(&mut self, id: DialogId, flow: F) {
+        if let Some(dialog) = self.get_mut(id) {
+            dialog.flow = flow;
+        }
+    }
+
     /// Our 2xx that is waiting for its ACK.
     pub fn stored_2xx(&self, id: DialogId) -> Option<(&[u8], F)> {
         let dialog = self.get(id)?;

@@ -13,7 +13,7 @@ script can decide what happens to each call.
 | [Starting](#starting) (this page) | The first call, and what the machine needs |
 | [Scripting](scripting.md) | Deciding where calls go in Lua: routing, answering, bridging, keys and tones |
 | [Calls and media](calls-and-media.md) | A call from start to end, ringing and early media, codecs and transcoding, hold |
-| [Deployment](deployment.md) | Addresses and NAT, ports, cores, TLS, running behind a proxy and in containers |
+| [Deployment](deployment.md) | Addresses and NAT, ports, cores, TLS, DNS, running behind a proxy and in containers |
 | [Options](options.md) | Every option of the program |
 | [Operations](operations.md) | Reports, call records, stopping, common problems |
 

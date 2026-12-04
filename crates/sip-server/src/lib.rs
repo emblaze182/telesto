@@ -45,6 +45,8 @@
 
 pub mod cores;
 pub mod ident;
+pub mod identity;
+pub mod names;
 pub mod signals;
 pub mod streams;
 pub mod wheel;
@@ -55,7 +57,7 @@ use session::{
     cause_of_status, status_of_cause, Action as CallAction, Call, Cause, Command, Description,
     Event, Family, LegId, LegState, Media, Reoffer, Role, SipMedia,
 };
-use signal::Target;
+use signal::{Check, Target};
 pub use signals::Signals;
 pub use sip_dialog::SessionTimers;
 use sip_dialog::{
@@ -75,7 +77,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-pub use streams::{StreamConfig, StreamStats, Streams, Tls};
+pub use streams::{Accept, Expect, StreamConfig, StreamStats, Streams, Tls};
 use wheel::Wheel;
 
 /// The methods the core handles, for Allow.
@@ -85,6 +87,13 @@ pub(crate) const ALLOW: &[u8] = b"INVITE, ACK, BYE, CANCEL, OPTIONS, UPDATE, PRA
 /// a stream.
 pub trait Transport {
     fn send(&mut self, bytes: &[u8], to: Flow);
+
+    /// Sends to a callee over TLS, on a connection whose certificate
+    /// shows what `expect` asks (`streams::Expect`). A transport with no
+    /// TLS sends as `send`.
+    fn send_checked(&mut self, bytes: &[u8], to: Flow, _expect: &streams::Expect) {
+        self.send(bytes, to);
+    }
 
     /// Whether a message to `to` goes at once: over TCP or TLS, whether a
     /// connection to its address is open. UDP always is.
@@ -261,8 +270,9 @@ pub struct Config {
 }
 
 /// What a call to a target may take where the module that dials it says
-/// nothing (`signal::Options`), and how many targets one call may have.
-#[derive(Clone, Copy, Debug)]
+/// nothing (`signal::Options`), how many targets one call may have, and
+/// the node's DNS for names.
+#[derive(Clone, Debug)]
 pub struct Calling {
     /// The most targets called at once for one call; a longer list is
     /// not called (`signal::Actions::dial_all`). `MOST_TARGETS` by
@@ -271,7 +281,19 @@ pub struct Calling {
     /// A target's ring, response and connect times where it has none of
     /// its own; none by default, so Timer C, Timer B and the time a
     /// connection has to open (`StreamConfig::open_within`) bound them.
+    /// `names` and `tls` likewise: names are not looked up unless a
+    /// module says so, and a certificate is checked as `signal::Check`
+    /// says by default.
     pub options: signal::Options,
+    /// The node's DNS (`names`); with none, no name is looked up,
+    /// whatever the options say.
+    pub names: Option<names::Names>,
+    /// Whether names in requests that came to us are looked up: the top
+    /// Record-Route or the Contact of a dialog taken over TCP or TLS,
+    /// where our later requests in it go once its connection is gone; and
+    /// the Via of a request whose response cannot reach the address it
+    /// came from (RFC 3263 5). Off by default.
+    pub names_in: bool,
 }
 
 /// How many targets one call may have at once by default.
@@ -282,6 +304,8 @@ impl Default for Calling {
         Self {
             most_targets: MOST_TARGETS,
             options: signal::Options::default(),
+            names: None,
+            names_in: false,
         }
     }
 }
@@ -433,9 +457,29 @@ enum Due {
     SignalGiveUp(u64),
     /// A call a module holds has waited `HOLD_LIMIT` for its decision.
     Held(u64),
-    /// A callee's time of this kind is up (`signal::Options`): call, leg.
-    Callee(u64, LegId, Limit),
+    /// A callee's time of this kind is up (`signal::Options`): call, leg,
+    /// and for a callee by name, the attempt its response and connect
+    /// times are for.
+    Callee(u64, LegId, Limit, u16),
+    /// A callee by name has waited a while for DNS: it looks again, as an
+    /// expired answer may serve now (RFC 8767), or is given up after
+    /// `LOCATE_WITHIN`.
+    Locate(u64, LegId),
+    /// 64*T1 after our CANCEL of an attempt let go: its INVITE is given
+    /// up if still no final response came.
+    FormerGiveUp(TransactionId),
 }
+
+/// How long a callee by name waits for DNS at the most, for its first
+/// address or its next; then it is given up as unreachable, or as its
+/// last attempt failed. The worker gives a question up after
+/// `names::GIVE_UP_AFTER`, so this is only a bound.
+pub const LOCATE_WITHIN: Duration = Duration::from_secs(10);
+
+/// How many responses are kept at the most for `--names-in` (RFC 3263
+/// 5); past it the oldest goes. Each is kept 64 × T1 from when it was
+/// last sent.
+pub const MOST_REPLIES: usize = 4_096;
 
 /// The times a callee has, each from when it is dialed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -453,6 +497,79 @@ struct Reached {
     flow: Flow,
     options: signal::Options,
     sips: bool,
+    aimed: Option<Box<Aimed>>,
+}
+
+/// What the attempts at a callee share where it is more than an address:
+/// a name to look up, or a certificate check of its own.
+struct Aimed {
+    /// What its certificate must show over TLS; `None` for the default,
+    /// the route's name (`Tls::names`) or the address.
+    expect: Option<Expect>,
+    name: Option<Located>,
+}
+
+/// An incoming dialog over a stream whose peer is a name, waiting for
+/// DNS to say where it leads (`Calling::names_in`).
+struct Naming {
+    dialog: DialogId,
+    target: sip_dns::Target,
+    /// When it was asked, and the draw for its SRV order.
+    since: Instant,
+    seed: u64,
+}
+
+/// A response that went over a stream to a request whose top Via names a
+/// host (`Calling::names_in`): where it cannot be delivered, it goes to
+/// the addresses that name leads to, one after another (RFC 3263 5).
+struct Kept {
+    id: TransactionId,
+    via: sip_dns::Target,
+    bytes: Box<[u8]>,
+    /// Where it went last.
+    to: Flow,
+    /// Where it could not be delivered.
+    tried: Vec<SocketAddr>,
+    /// Since when DNS is asked for it, and the draw for its SRV order.
+    since: Option<Instant>,
+    seed: u64,
+    /// Whether it waits for DNS.
+    waiting: bool,
+    /// When it is let go.
+    until: Instant,
+}
+
+/// A callee whose host is a name (RFC 3263): its addresses are tried in
+/// turn, each attempt an INVITE identical to the last but for its branch
+/// (4.3).
+struct Located {
+    target: sip_dns::Target,
+    /// Our Request-URI, which keeps the name as written.
+    uri: Box<[u8]>,
+    /// When it was dialed, so an answer since serves it whatever its TTL,
+    /// and the draw for its SRV order.
+    since: Instant,
+    seed: u64,
+    /// Where its attempt goes; `None` while DNS is asked.
+    hop: Option<sip_dns::Hop>,
+    /// The addresses its attempts went to before.
+    tried: Vec<sip_dns::Hop>,
+    /// The family its media is offered in.
+    family: Family,
+    /// What every attempt repeats: our offer, once the call made it, and
+    /// the Call-ID.
+    offer: Option<Box<str>>,
+    call_id: Option<Box<str>>,
+    /// Its attempt, which its response and connect times are for: each
+    /// address has them.
+    attempt: u16,
+    response: Option<Duration>,
+    connect: Option<Duration>,
+    /// Why its last attempt failed: its cause where none is left.
+    failed: Cause,
+    /// Since when it waits for DNS, and when it looks again.
+    waiting_since: Option<Instant>,
+    look_at: Option<Instant>,
 }
 
 /// How long a module may hold a new call while it decides where the
@@ -498,6 +615,9 @@ enum Sent {
     /// A signal passed over to the other leg of a bridge, whose answer
     /// goes back to the sender.
     Pass(u64),
+    /// The INVITE of an attempt at a callee by name that was let go for
+    /// the next address, and whether it was cancelled.
+    Former(bool),
     Other,
 }
 
@@ -549,6 +669,8 @@ struct SipLeg {
     /// asked for it (RFC 3261 12.1.1), or the callee's target is `sips:`
     /// (8.1.1.8).
     sips: bool,
+    /// For a callee by name, or with a certificate check of its own.
+    aimed: Option<Box<Aimed>>,
 }
 
 /// One fork of a callee's INVITE, before the answer: a phone behind a
@@ -694,6 +816,15 @@ pub struct Core<T: Transport> {
     /// The node is stopping: new calls are refused as by a busy
     /// core, and the calls in progress go on.
     draining: bool,
+    /// Callees by name waiting for DNS, and the news of the node's names
+    /// last seen (`names::Names::news`).
+    locating: Vec<(u64, LegId)>,
+    names_seen: u64,
+    /// With names in looked up: incoming dialogs waiting for DNS, the
+    /// requests whose Via names a host, and the responses kept for them.
+    naming: Vec<Naming>,
+    via_named: Map<TransactionId, sip_dns::Target>,
+    replies: std::collections::VecDeque<Kept>,
 }
 
 impl<T: Transport> Core<T> {
@@ -781,6 +912,11 @@ impl<T: Transport> Core<T> {
             steering: None,
             forwarded: Vec::new(),
             draining: false,
+            locating: Vec::new(),
+            names_seen: 0,
+            naming: Vec::new(),
+            via_named: Map::default(),
+            replies: std::collections::VecDeque::new(),
         }
     }
 
@@ -968,7 +1104,11 @@ impl<T: Transport> Core<T> {
                 + self.waiting.len()
                 + self.waiting_by_tx.len()
                 + self.on_stream.len()
-                + self.stream_peer.len(),
+                + self.stream_peer.len()
+                + self.locating.len()
+                + self.naming.len()
+                + self.via_named.len()
+                + self.replies.len(),
             timers: self.wheel.len(),
         }
     }
@@ -991,6 +1131,7 @@ impl<T: Transport> Core<T> {
     ) {
         self.now = now;
         let peer = canonical(peer);
+        self.replies_failed(protocol, peer);
         let Some(ids) = self.on_stream.get(&(protocol, peer)) else {
             return;
         };
@@ -1005,13 +1146,18 @@ impl<T: Transport> Core<T> {
         for id in ids {
             self.stats.transport_failures += 1;
             if let Some(&(key, leg, Sent::Invite)) = self.client_tx.get(&id) {
-                if let Some(sip) = self.leg_mut(key, leg) {
-                    if !sip.ended && !sip.answered {
+                let live = self
+                    .leg_mut(key, leg)
+                    .is_some_and(|sip| !sip.ended && !sip.answered);
+                // A callee by name goes on to its next address (RFC 3263
+                // 4.3).
+                if live && !self.try_next(key, leg, Cause::Overload, media) {
+                    if let Some(sip) = self.leg_mut(key, leg) {
                         sip.ended = true;
-                        // The node found it out; the callee said nothing.
-                        self.ended_by(key, None);
-                        self.call_event(key, leg, Event::Ended(Cause::Overload), media);
                     }
+                    // The node found it out; the callee said nothing.
+                    self.ended_by(key, None);
+                    self.call_event(key, leg, Event::Ended(Cause::Overload), media);
                 }
             }
             let mut actions = std::mem::take(&mut self.tx_actions);
@@ -1086,7 +1232,18 @@ impl<T: Transport> Core<T> {
                 Due::CancelGiveUp(key, leg) => self.cancel_give_up(key, leg, media),
                 Due::SignalGiveUp(signal) => self.signal_give_up(signal, media),
                 Due::Held(key) => self.hold_over(key, media),
-                Due::Callee(key, leg, limit) => self.callee_limit(key, leg, limit, media),
+                Due::Callee(key, leg, limit, attempt) => {
+                    self.callee_limit(key, leg, limit, attempt, media)
+                }
+                Due::Locate(key, leg) => {
+                    if let Some(located) = self.located_mut(key, leg) {
+                        if located.look_at.is_some_and(|at| at <= now) {
+                            located.look_at = None;
+                        }
+                    }
+                    self.look_again(key, leg, media);
+                }
+                Due::FormerGiveUp(id) => self.former_give_up(id, media),
             }
         }
         self.poll_modules(media);
@@ -1275,7 +1432,10 @@ impl<T: Transport> Core<T> {
                         .receive_request(message, from, from.reliability(), &mut tx);
                 self.tx_done(&mut tx, None, media);
                 match outcome {
-                    RequestOutcome::New(id) => self.new_request(id, message, from, media),
+                    RequestOutcome::New(id) => {
+                        self.note_via(id, message, from);
+                        self.new_request(id, message, from, media)
+                    }
                     // Here already by another path (SR-12).
                     RequestOutcome::Merged(id) => {
                         self.call_refused(message, 482, media);
@@ -1502,11 +1662,12 @@ impl<T: Transport> Core<T> {
             };
         // The UAS dialog starts now, so later responses need no parsing.
         let contact = self.contact(from, sips);
+        let (flow, named) = dialog_target(message, from, self.names_in());
         let dialog = match self.dialogs.uas_create(
             message,
             tag.as_bytes(),
             contact.as_bytes(),
-            target_flow(message, from),
+            flow,
             sips_uri && from.protocol == Protocol::Tls,
         ) {
             Ok(dialog) => dialog,
@@ -1549,6 +1710,15 @@ impl<T: Transport> Core<T> {
         sip_leg.sips = sips;
         sip_leg.late = late;
         sip_leg.dialog = Some(dialog);
+        if let Some(target) = named {
+            // Over TLS, a new connection to it must show the name, as one
+            // to a callee by name must.
+            if from.protocol == Protocol::Tls {
+                let check = self.config.calling.options.tls;
+                sip_leg.aimed = aimed(expect_of(check, None, Some(target.host.as_str())), None);
+            }
+            self.name_dialog(dialog, target);
+        }
         sip_leg.head = head.headers().into();
         sip_leg.cseq = message.cseq.number;
         self.by_dialog.insert(dialog, (key, leg));
@@ -1846,7 +2016,7 @@ impl<T: Transport> Core<T> {
             &mut actions,
         ) {
             let ack = ack.to_vec();
-            self.transport.send(&ack, flow);
+            self.send_to(&ack, flow, Some((key, leg)));
         }
         self.dialog_done(&mut actions, media);
     }
@@ -1887,6 +2057,9 @@ impl<T: Transport> Core<T> {
             }
             Some(&(_, _, Sent::Pass(signal))) => {
                 return self.far_side_answered(signal, message, media);
+            }
+            Some(&(key, leg, Sent::Former(cancelled))) => {
+                return self.former_response(id, key, leg, cancelled, message, from, media);
             }
             _ => return,
         };
@@ -2081,12 +2254,66 @@ impl<T: Transport> Core<T> {
                 }
             }
             _ => {
+                // A 503 sends a callee by name on to its next address (RFC
+                // 3263 4.3); its transaction acknowledges it.
+                if code == 503 && self.try_next(key, leg, cause_of_status(code), media) {
+                    return;
+                }
                 if let Some(sip) = self.leg_mut(key, leg) {
                     sip.final_done = true;
                     sip.ended = true;
                 }
                 self.ended_by(key, Some(leg));
                 self.call_event(key, leg, Event::Ended(cause_of_status(code)), media);
+            }
+        }
+    }
+
+    /// A response to the INVITE of an attempt let go (`try_next`): a
+    /// provisional one has it cancelled, once; a 2xx is acknowledged and
+    /// its dialog ended, as any answer the call cannot use (RFC 3261
+    /// 13.2.2.4); its transaction acknowledges any other final one.
+    #[allow(clippy::too_many_arguments)]
+    fn former_response<M: Media>(
+        &mut self,
+        id: TransactionId,
+        key: u64,
+        leg: LegId,
+        cancelled: bool,
+        message: &Message<'_>,
+        from: Flow,
+        media: &mut M,
+    ) {
+        let StartLine::Response { code, .. } = message.start_line else {
+            return;
+        };
+        if code < 200 {
+            if !cancelled {
+                if let Some(entry) = self.client_tx.get_mut(&id) {
+                    entry.2 = Sent::Former(true);
+                }
+                self.cancel_former(id, key, leg, media);
+            }
+            return;
+        }
+        if code >= 300 {
+            return;
+        }
+        let sips = self
+            .calls
+            .get(&key)
+            .and_then(|slot| slot.legs.get(leg))
+            .is_some_and(|sip| sip.sips);
+        let mut actions = std::mem::take(&mut self.dialog_actions);
+        let contact = self.contact(from, sips);
+        let outcome =
+            self.dialogs
+                .receive_response(message, contact.as_bytes(), from, sips, &mut actions);
+        self.dialog_done(&mut actions, media);
+        self.dialog_actions = actions;
+        if let DialogResponse::Deliver(dialog) = outcome {
+            if !self.by_dialog.contains_key(&dialog) {
+                self.bye_in(dialog, media);
             }
         }
     }
@@ -2272,29 +2499,13 @@ impl<T: Transport> Core<T> {
     /// longer than `Calling::most_targets` is not called; where none can
     /// be, the modules are told the callee is gone.
     pub(crate) fn dial_on<M: Media>(&mut self, key: u64, targets: Vec<Target>, media: &mut M) {
-        let calling = self.config.calling;
-        let reachable: Vec<Reached> = if targets.len() > calling.most_targets {
+        let node = self.config.calling.options;
+        let reachable: Vec<Reached> = if targets.len() > self.config.calling.most_targets {
             Vec::new()
         } else {
             targets
                 .into_iter()
-                .filter_map(|target| {
-                    let options = target.options.or(calling.options);
-                    let (user, flow, sips) = match &target.uri {
-                        None => (None, self.route(), false),
-                        Some(uri) => {
-                            let (user, flow, sips) = target_of(uri.as_bytes())?;
-                            (Some(user), flow, sips)
-                        }
-                    };
-                    self.advertise(Family::of(flow.peer.ip()))?;
-                    Some(Reached {
-                        user,
-                        flow,
-                        options,
-                        sips,
-                    })
-                })
+                .filter_map(|target| self.reached(&target, node))
                 .collect()
         };
         // A new call, in answer to its start: where it goes when it is
@@ -2326,6 +2537,105 @@ impl<T: Transport> Core<T> {
         self.call_actions(key, out, media);
     }
 
+    /// `target` as it is dialed, over the node's `node` options; `None`
+    /// where it cannot be. A host that is a name is looked up where the
+    /// options let it (`signal::Options::names`), and one DNS already
+    /// says has no address cannot be dialed either. The route keeps its
+    /// own certificate check unless the module gives one.
+    fn reached(&self, target: &Target, node: signal::Options) -> Option<Reached> {
+        let options = target.options.or(node);
+        let tls_name = target.tls_name.as_deref();
+        let Some(uri) = &target.uri else {
+            let flow = self.route();
+            self.advertise(Family::of(flow.peer.ip()))?;
+            let expect = expect_of(target.options.tls, tls_name, None);
+            return Some(Reached {
+                user: None,
+                flow,
+                options,
+                sips: false,
+                aimed: aimed(expect, None),
+            });
+        };
+        if let Some((user, flow, sips)) = target_of(uri.as_bytes()) {
+            self.advertise(Family::of(flow.peer.ip()))?;
+            let expect = expect_of(options.tls, tls_name, None);
+            return Some(Reached {
+                user: Some(user),
+                flow,
+                options,
+                sips,
+                aimed: aimed(expect, None),
+            });
+        }
+        let names = self
+            .config
+            .calling
+            .names
+            .as_ref()
+            .filter(|_| options.names == Some(true))?;
+        let NameTarget {
+            user,
+            target: name,
+            request_uri,
+        } = name_target_of(uri.as_bytes())?;
+        let seed = random_u64();
+        let plan = names.locate(&name, self.can(names), self.now, self.now, seed);
+        if plan.settled && plan.hops.is_empty() {
+            return None;
+        }
+        let hop = plan.hops.first().copied();
+        // Its family is guessed until DNS has its address.
+        let family = hop.map_or(
+            if self.config.advertise_v4.is_some() {
+                Family::V4
+            } else {
+                Family::V6
+            },
+            |hop| Family::of(hop.address.ip()),
+        );
+        let flow = hop.map_or(
+            Flow {
+                protocol: if name.sips {
+                    Protocol::Tls
+                } else {
+                    Protocol::Udp
+                },
+                peer: SocketAddr::new(IpAddr::from([0, 0, 0, 0]), 0),
+                connection: 0,
+            },
+            flow_of,
+        );
+        let expect = expect_of(options.tls, tls_name, Some(name.host.as_str()));
+        let sips = name.sips;
+        Some(Reached {
+            user: Some(user),
+            flow,
+            options,
+            sips,
+            aimed: aimed(
+                expect,
+                Some(Located {
+                    target: name,
+                    uri: request_uri,
+                    since: self.now,
+                    seed,
+                    hop,
+                    tried: Vec::new(),
+                    family,
+                    offer: None,
+                    call_id: None,
+                    attempt: 0,
+                    response: options.response,
+                    connect: options.connect,
+                    failed: Cause::Unreachable,
+                    waiting_since: None,
+                    look_at: None,
+                }),
+            ),
+        })
+    }
+
     /// A callee leg toward a target, dialed, with its times set.
     fn add_callee<M: Media>(
         &mut self,
@@ -2348,6 +2658,13 @@ impl<T: Transport> Core<T> {
         );
         leg.user = target.user;
         leg.sips = target.sips;
+        // A callee by name: its family as DNS has it, or guessed.
+        let located = target
+            .aimed
+            .as_ref()
+            .and_then(|aimed| aimed.name.as_ref())
+            .map(|located| (located.hop.is_some(), located.family));
+        leg.aimed = target.aimed;
         slot.legs.push(leg);
         slot.failed = None;
         let options = target.options;
@@ -2357,22 +2674,408 @@ impl<T: Transport> Core<T> {
             (options.response, Limit::Response),
             (options.connect.filter(|_| streamed), Limit::Connect),
         ] {
+            // A callee by name has its response and connect times at each
+            // address (`send_invite`).
+            if located.is_some() && limit != Limit::Ring {
+                continue;
+            }
             if let Some(time) = time {
                 self.wheel
-                    .set(self.now, time, Due::Callee(key, callee, limit));
+                    .set(self.now, time, Due::Callee(key, callee, limit, 0));
             }
         }
+        let family = match located {
+            Some((known, family)) => {
+                if !known {
+                    self.wait_for_names(key, callee);
+                }
+                family
+            }
+            None => Family::of(target.flow.peer.ip()),
+        };
         if let Some(slot) = self.calls.get_mut(&key) {
-            slot.call
-                .dial(callee, Family::of(target.flow.peer.ip()), media, out);
+            slot.call.dial(callee, family, media, out);
         }
+    }
+
+    /// A callee by name waits for DNS: it looks again with news of the
+    /// node's names (`names_changed`), and after a while in any case
+    /// (`Due::Locate`).
+    fn wait_for_names(&mut self, key: u64, leg: LegId) {
+        let now = self.now;
+        let wait = self
+            .config
+            .calling
+            .names
+            .as_ref()
+            .map_or(Duration::from_secs(1), |names| names.limits().wait);
+        let Some(located) = self
+            .calls
+            .get_mut(&key)
+            .and_then(|slot| slot.legs.get_mut(leg))
+            .and_then(|sip| sip.aimed.as_mut())
+            .and_then(|aimed| aimed.name.as_mut())
+        else {
+            return;
+        };
+        located.waiting_since.get_or_insert(now);
+        if located.look_at.is_none() {
+            located.look_at = Some(now + wait);
+            self.wheel.set(now, wait, Due::Locate(key, leg));
+        }
+        if !self.locating.contains(&(key, leg)) {
+            self.locating.push((key, leg));
+        }
+    }
+
+    /// The node's names have news (`names::Names::news`): each callee
+    /// waiting for DNS looks again, and is called at its address, or
+    /// given up where it has none.
+    pub fn names_changed<M: Media>(&mut self, now: Instant, media: &mut M) {
+        let Some(news) = self.config.calling.names.as_ref().map(names::Names::news) else {
+            return;
+        };
+        if news == self.names_seen {
+            return;
+        }
+        self.names_seen = news;
+        self.now = now;
+        for (key, leg) in std::mem::take(&mut self.locating) {
+            self.look_again(key, leg, media);
+        }
+        for naming in std::mem::take(&mut self.naming) {
+            if let Some(naming) = self.look_up_dialog(naming) {
+                self.naming.push(naming);
+            }
+        }
+        if self.replies.iter().any(|reply| reply.waiting) {
+            let (waiting, rest) = std::mem::take(&mut self.replies)
+                .into_iter()
+                .partition::<Vec<Kept>, _>(|reply| reply.waiting);
+            self.replies = rest.into();
+            for reply in waiting {
+                self.reply_onward(reply);
+            }
+        }
+    }
+
+    /// Whether names in requests that come to the node are looked up.
+    fn names_in(&self) -> bool {
+        self.config.calling.names_in && self.config.calling.names.is_some()
+    }
+
+    /// An incoming dialog over a stream whose peer is a name: its flow
+    /// goes where DNS says the name leads, now or once DNS answers
+    /// (`names_changed`); until then, and where DNS has nothing, where
+    /// the request's answers go. Its connection is kept while it lasts.
+    fn name_dialog(&mut self, dialog: DialogId, target: sip_dns::Target) {
+        let naming = Naming {
+            dialog,
+            target,
+            since: self.now,
+            seed: random_u64(),
+        };
+        if let Some(naming) = self.look_up_dialog(naming) {
+            let now = self.now;
+            self.naming
+                .retain(|waiting| now < waiting.since + LOCATE_WITHIN);
+            self.naming.push(naming);
+        }
+    }
+
+    /// Moves a dialog's flow to the first address its peer's name leads
+    /// to, where DNS has one; the dialog back where it still waits, for
+    /// `LOCATE_WITHIN` at the most.
+    fn look_up_dialog(&mut self, naming: Naming) -> Option<Naming> {
+        let names = self.config.calling.names.clone()?;
+        let flow = self.dialogs.flow(naming.dialog)?;
+        let can = self.can(&names);
+        let plan = names.locate(&naming.target, can, self.now, naming.since, naming.seed);
+        if let Some(hop) = plan.hops.first() {
+            let peer = canonical(hop.address);
+            self.dialogs.set_flow(naming.dialog, Flow { peer, ..flow });
+            return None;
+        }
+        (!plan.settled && self.now < naming.since + LOCATE_WITHIN).then_some(naming)
+    }
+
+    /// With names in looked up, a request over a stream whose top Via
+    /// names a host: its responses are kept (`keep_reply`).
+    fn note_via(&mut self, id: TransactionId, message: &Message<'_>, from: Flow) {
+        if from.protocol == Protocol::Udp || !self.names_in() {
+            return;
+        }
+        if let Some(target) = via_target(message, from.protocol) {
+            self.via_named.insert(id, target);
+        }
+    }
+
+    /// Keeps a response sent to a request whose Via names a host, for 64 ×
+    /// T1, so it can go where the name leads if it cannot be delivered;
+    /// `MOST_REPLIES` at the most.
+    fn keep_reply(&mut self, id: TransactionId, via: sip_dns::Target, bytes: Box<[u8]>, to: Flow) {
+        let now = self.now;
+        while self.replies.front().is_some_and(|reply| reply.until <= now) {
+            self.replies.pop_front();
+        }
+        if self.replies.len() >= MOST_REPLIES {
+            self.replies.pop_front();
+        }
+        self.replies.push_back(Kept {
+            id,
+            via,
+            bytes,
+            to,
+            tried: Vec::new(),
+            since: None,
+            seed: 0,
+            waiting: false,
+            until: now + self.config.timers.t1 * 64,
+        });
+    }
+
+    /// The responses kept that went to `peer` over `protocol`, which could
+    /// not be delivered: the latest of each transaction goes on to the
+    /// next address its Via's name leads to (RFC 3261 18.2.2, RFC 3263 5).
+    fn replies_failed(&mut self, protocol: Protocol, peer: SocketAddr) {
+        if self.replies.is_empty() {
+            return;
+        }
+        let now = self.now;
+        let mut failed: Vec<Kept> = Vec::new();
+        for reply in std::mem::take(&mut self.replies) {
+            if reply.until <= now {
+                continue;
+            }
+            if !reply.waiting && reply.to.protocol == protocol && reply.to.peer == peer {
+                failed.push(reply);
+            } else {
+                self.replies.push_back(reply);
+            }
+        }
+        let mut seen = Vec::new();
+        failed.reverse();
+        failed.retain(|reply| {
+            let first = !seen.contains(&reply.id);
+            seen.push(reply.id);
+            first
+        });
+        for mut reply in failed.into_iter().rev() {
+            reply.tried.push(peer);
+            self.reply_onward(reply);
+        }
+    }
+
+    /// Sends a kept response to the first address its Via's name leads to
+    /// that it has not failed at, and keeps it again; it waits where DNS
+    /// has not answered, and is let go where no address is left.
+    fn reply_onward(&mut self, mut reply: Kept) {
+        let Some(names) = self.config.calling.names.clone() else {
+            return;
+        };
+        let since = match reply.since {
+            Some(since) => since,
+            None => {
+                reply.seed = random_u64();
+                *reply.since.insert(self.now)
+            }
+        };
+        let can = self.can(&names);
+        let plan = names.locate(&reply.via, can, self.now, since, reply.seed);
+        let next =
+            plan.hops.iter().map(|&hop| flow_of(hop)).find(|flow| {
+                flow.protocol == reply.to.protocol && !reply.tried.contains(&flow.peer)
+            });
+        reply.until = self.now + self.config.timers.t1 * 64;
+        match next {
+            Some(to) => {
+                let check = self.config.calling.options.tls;
+                let expect = (to.protocol == Protocol::Tls)
+                    .then(|| expect_of(check, None, Some(reply.via.host.as_str())))
+                    .flatten();
+                match &expect {
+                    Some(expect) => self.transport.send_checked(&reply.bytes, to, expect),
+                    None => self.transport.send(&reply.bytes, to),
+                }
+                reply.to = to;
+                reply.waiting = false;
+                self.replies.push_back(reply);
+            }
+            None if plan.settled => {}
+            None => {
+                reply.waiting = true;
+                self.replies.push_back(reply);
+            }
+        }
+    }
+
+    /// A callee by name that waits for DNS looks again: it goes on to its
+    /// next address where one is known, or is given up where none is
+    /// left, or it has waited `LOCATE_WITHIN`.
+    fn look_again<M: Media>(&mut self, key: u64, leg: LegId, media: &mut M) {
+        let waiting = self
+            .calls
+            .get(&key)
+            .filter(|slot| !slot.done)
+            .and_then(|slot| slot.legs.get(leg))
+            .filter(|sip| !sip.ended && !sip.answered)
+            .and_then(|sip| sip.aimed.as_ref()?.name.as_ref())
+            .filter(|located| located.hop.is_none())
+            .map(|located| (located.waiting_since, located.failed));
+        let Some((since, failed)) = waiting else {
+            return;
+        };
+        let late = since.is_some_and(|since| self.now >= since + LOCATE_WITHIN);
+        if late || !self.advance(key, leg, media) {
+            if let Some(sip) = self.leg_mut(key, leg) {
+                sip.ended = true;
+            }
+            self.locating.retain(|&entry| entry != (key, leg));
+            self.ended_by(key, None);
+            self.call_event(key, leg, Event::Ended(failed), media);
+        }
+    }
+
+    /// A callee by name goes on to the first address of its name it has
+    /// not tried, as DNS has it now: its attempt goes there, once the
+    /// call has started it. Where none is known yet, it waits for DNS;
+    /// `false` where none is left.
+    fn advance<M: Media>(&mut self, key: u64, leg: LegId, media: &mut M) -> bool {
+        let Some(names) = self.config.calling.names.clone() else {
+            return false;
+        };
+        let can = self.can(&names);
+        let now = self.now;
+        let Some(located) = self.located_mut(key, leg) else {
+            return false;
+        };
+        let plan = names.locate(&located.target, can, now, located.since, located.seed);
+        let Some(hop) = plan
+            .hops
+            .into_iter()
+            .find(|hop| !located.tried.contains(hop))
+        else {
+            if plan.settled {
+                return false;
+            }
+            self.wait_for_names(key, leg);
+            return true;
+        };
+        located.hop = Some(hop);
+        located.waiting_since = None;
+        let offer = located.offer.clone();
+        let family = Family::of(hop.address.ip());
+        let other_family = located.family != family;
+        if let Some(sip) = self.leg_mut(key, leg) {
+            sip.peer = flow_of(hop);
+        }
+        self.locating.retain(|&entry| entry != (key, leg));
+        // Not started by the call yet: it starts there (`send_invite`).
+        let Some(offer) = offer else {
+            return true;
+        };
+        if other_family {
+            // Its media is offered again in the family of the address,
+            // which starts it; one that has rung keeps its offer.
+            let mut out = Vec::new();
+            if let Some(slot) = self.calls.get_mut(&key) {
+                slot.call.redial(leg, family, media, &mut out);
+            }
+            if !out.is_empty() {
+                if let Some(located) = self.located_mut(key, leg) {
+                    located.family = family;
+                }
+                self.call_actions(key, out, media);
+                return true;
+            }
+        }
+        self.send_invite(key, leg, &offer, media);
+        true
+    }
+
+    /// An attempt at a callee by name failed with `cause` before an
+    /// answer: by a 503, a transport failure, or silence (RFC 3263 4.3).
+    /// Its INVITE is let go (`Sent::Former`) and the next address is
+    /// tried. `false` where none is left, and for any other callee.
+    fn try_next<M: Media>(&mut self, key: u64, leg: LegId, cause: Cause, media: &mut M) -> bool {
+        let Some(sip) = self.leg_mut(key, leg) else {
+            return false;
+        };
+        if sip.ended || sip.answered {
+            return false;
+        }
+        let Some(located) = sip.aimed.as_mut().and_then(|aimed| aimed.name.as_mut()) else {
+            return false;
+        };
+        if let Some(hop) = located.hop.take() {
+            located.tried.push(hop);
+        }
+        located.failed = cause;
+        located.attempt = located.attempt.wrapping_add(1);
+        let former = sip.invite_tx.take();
+        sip.provisional = false;
+        sip.cancel_waiting = false;
+        sip.final_done = false;
+        sip.forks.clear();
+        sip.dialog = None;
+        sip.no_answer_at = None;
+        if let Some(entry) = former.and_then(|id| self.client_tx.get_mut(&id)) {
+            entry.2 = Sent::Former(false);
+        }
+        self.advance(key, leg, media)
+    }
+
+    /// CANCEL for the INVITE of an attempt let go, which a provisional
+    /// response says reached its callee (RFC 3261 9.1).
+    fn cancel_former<M: Media>(&mut self, id: TransactionId, key: u64, leg: LegId, media: &mut M) {
+        let Some((invite, peer)) = self.transactions.outgoing(id) else {
+            return;
+        };
+        let invite = invite.to_vec();
+        let Some((cancel, branch)) = self.cancel_for(&invite) else {
+            return;
+        };
+        let mut actions = std::mem::take(&mut self.tx_actions);
+        let cancel_id = self.transactions.send_request(
+            b"CANCEL",
+            &branch,
+            &cancel,
+            peer,
+            peer.reliability(),
+            &mut actions,
+        );
+        self.track_stream(cancel_id, peer);
+        self.client_tx.insert(cancel_id, (key, leg, Sent::Other));
+        self.tx_done(&mut actions, None, media);
+        self.tx_actions = actions;
+        let give_up = self.config.timers.t1 * 64;
+        self.wheel.set(self.now, give_up, Due::FormerGiveUp(id));
+    }
+
+    /// No final response 64*T1 after the CANCEL of an attempt let go: its
+    /// INVITE is given up (RFC 3261 9.1).
+    fn former_give_up<M: Media>(&mut self, id: TransactionId, media: &mut M) {
+        if !matches!(self.client_tx.get(&id), Some((_, _, Sent::Former(_)))) {
+            return;
+        }
+        let mut actions = std::mem::take(&mut self.tx_actions);
+        self.transactions.transport_failed(id, &mut actions);
+        self.tx_done(&mut actions, None, media);
+        self.tx_actions = actions;
     }
 
     /// A callee's time is up (`signal::Options`). Its ring time gives it
     /// up as not answering, unless it has answered; its response time as
     /// unreachable, unless it has said anything, if only 100; its connect
     /// time likewise, unless its connection is open.
-    fn callee_limit<M: Media>(&mut self, key: u64, leg: LegId, limit: Limit, media: &mut M) {
+    fn callee_limit<M: Media>(
+        &mut self,
+        key: u64,
+        leg: LegId,
+        limit: Limit,
+        attempt: u16,
+        media: &mut M,
+    ) {
         let Some(slot) = self.calls.get_mut(&key).filter(|slot| !slot.done) else {
             return;
         };
@@ -2384,6 +3087,16 @@ impl<T: Transport> Core<T> {
         let Some(sip) = slot.legs.get(leg).filter(|_| calling) else {
             return;
         };
+        // A callee by name has its response and connect times for each
+        // attempt; an earlier one's are let go.
+        let located = sip
+            .aimed
+            .as_ref()
+            .and_then(|aimed| aimed.name.as_ref())
+            .map(|located| located.attempt);
+        if limit != Limit::Ring && located.is_some_and(|current| current != attempt) {
+            return;
+        }
         let silent = sip
             .invite_tx
             .is_none_or(|id| self.transactions.unanswered(id));
@@ -2393,6 +3106,12 @@ impl<T: Transport> Core<T> {
             Limit::Response if silent => Cause::NoAnswer,
             Limit::Connect if silent && !self.transport.ready(sip.peer) => Cause::Overload,
             _ => return,
+        };
+        if limit != Limit::Ring && located.is_some() && self.try_next(key, leg, cause, media) {
+            return;
+        }
+        let Some(slot) = self.calls.get_mut(&key) else {
+            return;
         };
         slot.ended_by = None;
         let mut out = Vec::new();
@@ -2448,6 +3167,7 @@ impl<T: Transport> Core<T> {
                             flow: route,
                             options: self.config.calling.options,
                             sips: false,
+                            aimed: None,
                         };
                         self.add_callee(key, target, media, &mut out);
                     }
@@ -2736,6 +3456,22 @@ impl<T: Transport> Core<T> {
     }
 
     fn send_invite<M: Media>(&mut self, key: u64, leg: LegId, sdp: &str, media: &mut M) {
+        // A callee by name: every attempt repeats its offer, Request-URI
+        // and Call-ID (RFC 3263 4.3); while DNS is asked, it waits.
+        let mut by_name = None;
+        if let Some(located) = self.located_mut(key, leg) {
+            located.offer = Some(sdp.into());
+            if located.hop.is_none() {
+                return self.wait_for_names(key, leg);
+            }
+            by_name = Some((
+                located.uri.clone(),
+                located.call_id.clone(),
+                located.attempt,
+                located.response,
+                located.connect,
+            ));
+        }
         let Some(slot) = self.calls.get(&key) else {
             return;
         };
@@ -2763,8 +3499,20 @@ impl<T: Transport> Core<T> {
         if !sips {
             uri.extend_from_slice(target.protocol.uri_parameter().as_bytes());
         }
+        if let Some((written, ..)) = &by_name {
+            uri = written.to_vec();
+        }
         let branch = self.idents.branch();
-        let call_id = self.idents.token();
+        let call_id = match by_name
+            .as_ref()
+            .and_then(|(_, call_id, ..)| call_id.as_deref())
+        {
+            Some(call_id) => call_id.to_string(),
+            None => self.idents.token(),
+        };
+        if let Some(located) = self.located_mut(key, leg) {
+            located.call_id = Some(call_id.as_str().into());
+        }
         let contact = self.contact(target, sips);
         let via = format!(
             "SIP/2.0/{} {host};branch={branch};rport",
@@ -2806,6 +3554,20 @@ impl<T: Transport> Core<T> {
         }
         let check = self.no_answer_check(timer_c);
         self.wheel.set(now, check, Due::NoAnswer(key, leg));
+        // A callee by name has its response and connect times at each
+        // address.
+        if let Some((_, _, attempt, response, connect)) = by_name {
+            let streamed = target.protocol != Protocol::Udp;
+            for (time, limit) in [
+                (response, Limit::Response),
+                (connect.filter(|_| streamed), Limit::Connect),
+            ] {
+                if let Some(time) = time {
+                    self.wheel
+                        .set(now, time, Due::Callee(key, leg, limit, attempt));
+                }
+            }
+        }
         self.tx_done(&mut actions, None, media);
         self.tx_actions = actions;
     }
@@ -2834,26 +3596,9 @@ impl<T: Transport> Core<T> {
         // Our INVITE cannot be read again only if we wrote it wrong
         // (TF-20): with no CANCEL to send, it is given up at once, so
         // nothing waits on it for ever.
-        let Ok(invite) = parse_datagram(&sip.invite, &self.limits) else {
+        let Some((cancel, branch)) = self.cancel_for(&sip.invite) else {
             return self.cancel_give_up(key, leg, media);
         };
-        let (StartLine::Request { uri, .. }, Some(branch)) =
-            (invite.start_line, invite.top_via.branch)
-        else {
-            return self.cancel_give_up(key, leg, media);
-        };
-        let mut writer = Writer::request(b"CANCEL", uri);
-        writer.copy(&invite, HeaderId::Via);
-        writer.header("Max-Forwards", b"70");
-        writer.copy(&invite, HeaderId::From);
-        writer.copy(&invite, HeaderId::To);
-        writer.copy(&invite, HeaderId::CallId);
-        writer.header_parts(
-            "CSeq",
-            &[invite.cseq.number.to_string().as_bytes(), b" CANCEL"],
-        );
-        let cancel = writer.finish(b"");
-        let branch = branch.to_vec();
         let mut actions = std::mem::take(&mut self.tx_actions);
         let id = self.transactions.send_request(
             b"CANCEL",
@@ -2870,6 +3615,28 @@ impl<T: Transport> Core<T> {
         let give_up = self.config.timers.t1 * 64;
         self.wheel
             .set(self.now, give_up, Due::CancelGiveUp(key, leg));
+    }
+
+    /// CANCEL for our INVITE `invite`, and its branch: the same
+    /// Request-URI, Via, From, To, Call-ID and CSeq number (RFC 3261 9.1).
+    fn cancel_for(&self, invite: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        let invite = parse_datagram(invite, &self.limits).ok()?;
+        let (StartLine::Request { uri, .. }, Some(branch)) =
+            (invite.start_line, invite.top_via.branch)
+        else {
+            return None;
+        };
+        let mut writer = Writer::request(b"CANCEL", uri);
+        writer.copy(&invite, HeaderId::Via);
+        writer.header("Max-Forwards", b"70");
+        writer.copy(&invite, HeaderId::From);
+        writer.copy(&invite, HeaderId::To);
+        writer.copy(&invite, HeaderId::CallId);
+        writer.header_parts(
+            "CSeq",
+            &[invite.cseq.number.to_string().as_bytes(), b" CANCEL"],
+        );
+        Some((writer.finish(b"").to_vec(), branch.to_vec()))
     }
 
     /// No final response 64*T1 after our CANCEL: the callee is gone, so the
@@ -3288,8 +4055,19 @@ impl<T: Transport> Core<T> {
             match action {
                 TxAction::Send(id) => {
                     if let Some((bytes, to)) = self.transactions.outgoing(id) {
-                        self.transport.send(bytes, to);
+                        let leg = self.client_tx.get(&id).map(|&(key, leg, _)| (key, leg));
+                        match expect_for(&self.calls, leg, to) {
+                            Some(expect) => self.transport.send_checked(bytes, to, expect),
+                            None => self.transport.send(bytes, to),
+                        }
+                        let kept = self
+                            .via_named
+                            .get(&id)
+                            .map(|via| (via.clone(), Box::<[u8]>::from(bytes), to));
                         self.transactions.sent(id);
+                        if let Some((via, bytes, to)) = kept {
+                            self.keep_reply(id, via, bytes, to);
+                        }
                     }
                 }
                 TxAction::SendAck(id) => {
@@ -3310,17 +4088,23 @@ impl<T: Transport> Core<T> {
                         self.far_side_silent(signal, media);
                     }
                     if let Some(&(key, leg, Sent::Invite)) = self.client_tx.get(&id) {
-                        if let Some(sip) = self.leg_mut(key, leg) {
-                            if !sip.ended && !sip.answered {
+                        let live = self
+                            .leg_mut(key, leg)
+                            .is_some_and(|sip| !sip.ended && !sip.answered);
+                        // No response at all: a callee by name goes on to
+                        // its next address (RFC 3263 4.3).
+                        if live && !self.try_next(key, leg, Cause::NoAnswer, media) {
+                            if let Some(sip) = self.leg_mut(key, leg) {
                                 sip.ended = true;
-                                self.ended_by(key, None);
-                                self.call_event(key, leg, Event::Ended(Cause::NoAnswer), media);
                             }
+                            self.ended_by(key, None);
+                            self.call_event(key, leg, Event::Ended(Cause::NoAnswer), media);
                         }
                     }
                 }
                 TxAction::Terminated(id) => {
                     self.untrack_stream(id);
+                    self.via_named.remove(&id);
                     let client = self.client_tx.remove(&id);
                     self.server_tx.remove(&id);
                     if let Some((key, leg, Sent::Invite)) = client {
@@ -3382,14 +4166,16 @@ impl<T: Transport> Core<T> {
                     let mut more = Vec::new();
                     if let Ok(ack) = self.dialogs.ack(id, via.as_bytes(), &[], b"", &mut more) {
                         let ack = ack.to_vec();
-                        self.transport.send(&ack, flow);
+                        let leg = self.by_dialog.get(&id).copied();
+                        self.send_to(&ack, flow, leg);
                     }
                     actions.extend(more);
                 }
                 DialogAction::ResendAck(id) => {
                     if let Some((bytes, to)) = self.dialogs.stored_ack(id) {
                         let bytes = bytes.to_vec();
-                        self.transport.send(&bytes, to);
+                        let leg = self.by_dialog.get(&id).copied();
+                        self.send_to(&bytes, to, leg);
                     }
                 }
                 DialogAction::SetTimer(id, timer, after) => {
@@ -3466,10 +4252,44 @@ impl<T: Transport> Core<T> {
             &[invite.cseq.number.to_string().as_bytes(), b" ACK"],
         );
         let ack = writer.finish(b"");
-        self.transport.send(&ack, to);
+        let leg = self.client_tx.get(&id).map(|&(key, leg, _)| (key, leg));
+        self.send_to(&ack, to, leg);
     }
 
     // ---- Small helpers ----
+
+    /// Sends to `to`, a message for `leg` where it is one: over TLS
+    /// checked as its callee asks (`Aimed::expect`).
+    fn send_to(&mut self, bytes: &[u8], to: Flow, leg: Option<(u64, LegId)>) {
+        match expect_for(&self.calls, leg, to) {
+            Some(expect) => self.transport.send_checked(bytes, to, expect),
+            None => self.transport.send(bytes, to),
+        }
+    }
+
+    /// A callee by name, as it stands.
+    fn located_mut(&mut self, key: u64, leg: LegId) -> Option<&mut Located> {
+        self.calls
+            .get_mut(&key)?
+            .legs
+            .get_mut(leg)?
+            .aimed
+            .as_mut()?
+            .name
+            .as_mut()
+    }
+
+    /// What the node can reach by a name: its transports, and the families
+    /// it has an address in.
+    fn can(&self, names: &names::Names) -> sip_dns::Can {
+        sip_dns::Can {
+            udp: true,
+            tcp: true,
+            tls: names.tls(),
+            v4: self.config.advertise_v4.is_some(),
+            v6: self.config.advertise_v6.is_some(),
+        }
+    }
 
     fn leg_mut(&mut self, key: u64, leg: LegId) -> Option<&mut SipLeg> {
         self.calls.get_mut(&key)?.legs.get_mut(leg)
@@ -3566,6 +4386,7 @@ impl SipLeg {
             no_answer_at: None,
             user: None,
             sips: false,
+            aimed: None,
         }
     }
 }
@@ -3623,22 +4444,60 @@ fn reply_flow(message: &Message<'_>, from: Flow) -> Flow {
 }
 
 /// Where our requests in the dialog a request makes go once its
-/// connection has closed: its Contact, when that names an IP address, as
-/// the core does no DNS; else where its answers go. On UDP the
-/// flow it came on, as before.
-fn target_flow(message: &Message<'_>, reply: Flow) -> Flow {
+/// connection has closed: its top Record-Route, or with none its Contact
+/// (RFC 3261 12.2.1.1), where that names an IP address; else where its
+/// answers go. Where it names a host and `names` is on, what is looked up
+/// for it as well, over the same transport. On UDP the flow it came on,
+/// as before.
+fn dialog_target(
+    message: &Message<'_>,
+    reply: Flow,
+    names: bool,
+) -> (Flow, Option<sip_dns::Target>) {
     if reply.protocol == Protocol::Udp {
-        return reply;
+        return (reply, None);
     }
-    message
-        .header_values(HeaderId::Contact)
-        .next()
-        .and_then(uri_of)
-        .and_then(|uri| uri_address(uri, default_port(reply.protocol)))
-        .map_or(reply, |peer| Flow {
-            peer: canonical(peer),
-            ..reply
-        })
+    let first = |id| message.header_values(id).next().and_then(uri_of);
+    let Some(uri) = first(HeaderId::RecordRoute).or_else(|| first(HeaderId::Contact)) else {
+        return (reply, None);
+    };
+    if let Some(peer) = uri_address(uri, default_port(reply.protocol)) {
+        let peer = canonical(peer);
+        return (Flow { peer, ..reply }, None);
+    }
+    let named = names
+        .then(|| name_target_of(uri))
+        .flatten()
+        .map(|named| sip_dns::Target {
+            transport: Some(dns_transport(reply.protocol)),
+            sips: reply.protocol == Protocol::Tls,
+            ..named.target
+        });
+    (reply, named)
+}
+
+/// What a request's top Via is looked up as for its responses, where it
+/// names a host (RFC 3263 5): at its port, or by SRV for `protocol`
+/// where it has none.
+fn via_target(message: &Message<'_>, protocol: Protocol) -> Option<sip_dns::Target> {
+    let host = core::str::from_utf8(message.top_via.host).ok()?;
+    if host.starts_with('[') || host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    Some(sip_dns::Target {
+        host: sip_dns::Name::new(host)?,
+        port: message.top_via.port,
+        transport: Some(dns_transport(protocol)),
+        sips: protocol == Protocol::Tls,
+    })
+}
+
+fn dns_transport(protocol: Protocol) -> sip_dns::Transport {
+    match protocol {
+        Protocol::Udp => sip_dns::Transport::Udp,
+        Protocol::Tcp => sip_dns::Transport::Tcp,
+        Protocol::Tls => sip_dns::Transport::Tls,
+    }
 }
 
 fn default_port(protocol: Protocol) -> u16 {
@@ -3790,6 +4649,139 @@ fn target_of(target: &[u8]) -> Option<(Box<[u8]>, Flow, bool)> {
     ))
 }
 
+/// A target whose host is a name, as `name_target_of` reads it.
+struct NameTarget {
+    user: Box<[u8]>,
+    /// What is looked up for it (RFC 3263 4.1: its port and transport as
+    /// the URI gives them).
+    target: sip_dns::Target,
+    /// Our Request-URI, which keeps the name as written.
+    request_uri: Box<[u8]>,
+}
+
+/// A target whose host is a name. `None` for one whose host is an
+/// address, or that cannot be dialed, as `target_of` says.
+fn name_target_of(uri: &[u8]) -> Option<NameTarget> {
+    use sip_dns::Transport;
+    let user = user_of(uri);
+    if !plain_user(user) {
+        return None;
+    }
+    let (rest, sips) = match uri.strip_prefix(b"sips:") {
+        Some(rest) => (rest, true),
+        None => (uri.strip_prefix(b"sip:")?, false),
+    };
+    let host = match rest.iter().position(|&byte| byte == b'@') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
+    };
+    let host = core::str::from_utf8(host).ok()?;
+    let host = host.split(['?', '>']).next().unwrap_or(host);
+    let mut parts = host.split(';');
+    let host_port = parts.next()?;
+    let mut transport = None;
+    for parameter in parts {
+        let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        if name.trim().eq_ignore_ascii_case("transport") {
+            transport = Some(match (value.trim().to_ascii_lowercase().as_str(), sips) {
+                ("udp", false) => Transport::Udp,
+                ("tcp", false) => Transport::Tcp,
+                ("tls", _) | ("tcp", true) => Transport::Tls,
+                _ => return None,
+            });
+        }
+    }
+    let (name, port) = match host_port.rsplit_once(':') {
+        Some((name, port)) => (
+            name,
+            Some(port.parse::<u16>().ok().filter(|&port| port > 0)?),
+        ),
+        None => (host_port, None),
+    };
+    if name.starts_with('[') || name.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let name = sip_dns::Name::new(name)?;
+    let mut request = if sips {
+        b"sips:".to_vec()
+    } else {
+        b"sip:".to_vec()
+    };
+    if !user.is_empty() {
+        request.extend_from_slice(user);
+        request.push(b'@');
+    }
+    request.extend_from_slice(host_port.as_bytes());
+    // A `sips:` URI says TLS itself (RFC 5630 5.1.1).
+    match transport.filter(|_| !sips) {
+        Some(Transport::Udp) => request.extend_from_slice(b";transport=udp"),
+        Some(Transport::Tcp) => request.extend_from_slice(b";transport=tcp"),
+        Some(Transport::Tls) => request.extend_from_slice(b";transport=tls"),
+        None => {}
+    }
+    Some(NameTarget {
+        user: user.into(),
+        target: sip_dns::Target {
+            host: name,
+            port,
+            transport,
+            sips,
+        },
+        request_uri: request.into(),
+    })
+}
+
+/// Where a hop DNS found goes.
+fn flow_of(hop: sip_dns::Hop) -> Flow {
+    Flow {
+        protocol: match hop.transport {
+            sip_dns::Transport::Udp => Protocol::Udp,
+            sip_dns::Transport::Tcp => Protocol::Tcp,
+            sip_dns::Transport::Tls => Protocol::Tls,
+        },
+        peer: canonical(hop.address),
+        connection: 0,
+    }
+}
+
+/// What a callee's certificate must show over TLS, as `check` says: the
+/// domain is its `tls_name`, or else its host where that is a name. With
+/// no check, such a domain; for an address with none, the default.
+fn expect_of(check: Option<Check>, tls_name: Option<&str>, host: Option<&str>) -> Option<Expect> {
+    let domain = tls_name
+        .or(host)
+        .map(|domain| Expect::Domain(domain.to_ascii_lowercase().into()));
+    match check {
+        None => domain,
+        Some(Check::Nothing) => Some(Expect::Nothing),
+        Some(Check::Chain) => Some(Expect::Chain),
+        Some(Check::Address) => Some(Expect::Address),
+        Some(Check::Domain) => Some(domain.unwrap_or(Expect::Address)),
+    }
+}
+
+/// What a callee keeps beside its address, where it keeps anything.
+fn aimed(expect: Option<Expect>, name: Option<Located>) -> Option<Box<Aimed>> {
+    (expect.is_some() || name.is_some()).then(|| Box::new(Aimed { expect, name }))
+}
+
+/// What the certificate of `leg`'s callee must show, for a message to it
+/// over TLS; `None` for the default.
+fn expect_for(calls: &Map<u64, CallSlot>, leg: Option<(u64, LegId)>, to: Flow) -> Option<&Expect> {
+    if to.protocol != Protocol::Tls {
+        return None;
+    }
+    let (key, leg) = leg?;
+    calls
+        .get(&key)?
+        .legs
+        .get(leg)?
+        .aimed
+        .as_ref()?
+        .expect
+        .as_ref()
+}
+
 /// The user part of a SIP URI, or nothing.
 fn user_of(uri: &[u8]) -> &[u8] {
     let rest = uri
@@ -3911,6 +4903,17 @@ impl Transport for Net {
                 }
             }
         }
+    }
+
+    /// Over TLS on a connection of this core's, checked as `expect` asks.
+    /// A connection another core holds carried its dialog's first
+    /// message, checked then.
+    fn send_checked(&mut self, bytes: &[u8], to: Flow, expect: &streams::Expect) {
+        let holder = streams::core_of(to.connection);
+        if to.protocol != Protocol::Tls || (to.connection != 0 && holder != self.core) {
+            return self.send(bytes, to);
+        }
+        self.streams.send_checked(bytes, to, Some(expect));
     }
 }
 
@@ -4125,6 +5128,14 @@ pub(crate) fn run_core(
         mio::Interest::READABLE,
     )?;
     let number = config.core;
+    // DNS answers wake this core, which looks at its callees by name.
+    if let Some(names) = &config.calling.names {
+        let waker = match &mesh {
+            Some(mesh) => mesh.waker(),
+            None => std::sync::Arc::new(mio::Waker::new(poll.registry(), cores::WAKER)?),
+        };
+        names.wake_me(waker);
+    }
     let streams = Streams::for_core(
         streams,
         poll.registry().try_clone()?,
@@ -4266,6 +5277,7 @@ pub(crate) fn run_core(
             }
         }
         core.timers(now, &mut media);
+        core.names_changed(now, &mut media);
         if let Some(events) = events {
             while let Ok(event) = events.try_recv() {
                 // The core that owns the leg's call acts; the others do

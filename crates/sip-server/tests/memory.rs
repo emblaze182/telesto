@@ -7,7 +7,9 @@
 //! the timers have run out.
 
 use session::{Endpoint, Family, Media, MediaError};
-use signal::{Actions, Kind, Module, Signal, Target, Verdict};
+use signal::{Actions, Kind, Module, Options, Signal, Target, Verdict};
+use sip_dns::{Data, Key, Limits, Name, Outcome, Srv};
+use sip_server::names::Names;
 use sip_server::{Admission, Calling, Config, Core, Flow, Holding, Protocol, Signals, Transport};
 use srtp::{MasterKey, Suite};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -365,10 +367,17 @@ fn member(at: usize) -> String {
 impl Bench {
     /// A core whose module sends every call to `targets` at once.
     fn group(targets: usize) -> Self {
-        let now = Instant::now();
         let group = (0..targets)
             .map(|at| Target::from(format!("sip:m{at}@{}", member(at)).as_str()))
             .collect();
+        Self::dialing(group, Calling::default())
+    }
+
+    /// A core whose module sends every call to `group`, as `calling`
+    /// says.
+    fn dialing(group: Vec<Target>, calling: Calling) -> Self {
+        let now = Instant::now();
+        let targets = group.len();
         let core = Core::with_modules(
             Config {
                 port: 5060,
@@ -386,7 +395,7 @@ impl Bench {
                 admission: Admission::default(),
                 calling: Calling {
                     most_targets: targets,
-                    ..Calling::default()
+                    ..calling
                 },
             },
             Capture::default(),
@@ -496,6 +505,166 @@ fn what_a_ring_group_costs() {
             (bench.media.0 - endpoints) / CALLS as u64,
             messages / CALLS,
         );
+        bench.advance(Duration::from_secs(200));
+        assert_eq!(bench.core.held(), Holding::default());
+    }
+}
+
+/// A name in the node's cache: `host`'s A record, and with `srv` its SRV
+/// record for UDP leading to it, each kept a day.
+fn cache(names: &Names, host: &str, srv: Option<&str>, address: &str) {
+    let now = Instant::now();
+    names.answered(
+        &Key {
+            name: Name::new(host).unwrap(),
+            rtype: sip_dns::wire::A,
+        },
+        Outcome::Records {
+            ttl: 86_400,
+            records: vec![Data::A(address.parse().unwrap())],
+        },
+        now,
+    );
+    if let Some(service) = srv {
+        names.answered(
+            &Key {
+                name: Name::new(&format!("_sip._udp.{service}")).unwrap(),
+                rtype: sip_dns::wire::SRV,
+            },
+            Outcome::Records {
+                ttl: 86_400,
+                records: vec![Data::Srv(Srv {
+                    priority: 10,
+                    weight: 0,
+                    port: 5060,
+                    target: Name::new(host).unwrap(),
+                })],
+            },
+            now,
+        );
+    }
+}
+
+/// What a target by name costs, beside one by address: the bytes a name
+/// takes in the cache, with its port (an A record) and without (SRV and
+/// A); and the core's time for a whole call to it, from the cache. Printed;
+/// run with `cargo test --release -p sip-server --test memory --
+/// --ignored --nocapture name_costs`.
+#[test]
+#[ignore]
+fn what_a_name_costs() {
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Under the cache's bound (`Limits::most_names`, 10,000 entries),
+    // which an SRV name takes two of.
+    const NAMES: usize = 4_000;
+    for srv in [false, true] {
+        let names = Names::detached(Limits::default(), false);
+        // One first, so what grows once has grown.
+        cache(
+            &names,
+            "first.example.net",
+            srv.then_some("first.example.net"),
+            "198.51.100.1",
+        );
+        let base = live();
+        for at in 0..NAMES {
+            let host = format!("host{at}.example.net");
+            let service = format!("pbx{at}.example.net");
+            cache(
+                &names,
+                &host,
+                srv.then_some(service.as_str()),
+                "198.51.100.1",
+            );
+        }
+        assert_eq!(names.len(), (NAMES + 1) * (1 + usize::from(srv)));
+        println!(
+            "bytes a cached name, {}: {}",
+            if srv { "SRV and A" } else { "A" },
+            (live() - base) / NAMES as isize
+        );
+    }
+    // One look in the cache, as a dial makes: a name with its port, and
+    // one by SRV.
+    const LOOKS: u32 = 200_000;
+    let names = Names::detached(Limits::default(), false);
+    cache(
+        &names,
+        "desk.example.net",
+        Some("pbx.example.net"),
+        "198.51.100.1",
+    );
+    let can = sip_dns::Can {
+        udp: true,
+        tcp: true,
+        tls: false,
+        v4: true,
+        v6: false,
+    };
+    for (label, port, host) in [
+        ("with its port", Some(5060), "desk.example.net"),
+        ("SRV", None, "pbx.example.net"),
+    ] {
+        let target = sip_dns::Target {
+            host: Name::new(host).unwrap(),
+            port,
+            transport: Some(sip_dns::Transport::Udp),
+            sips: false,
+        };
+        let now = Instant::now();
+        let started = Instant::now();
+        for seed in 0..LOOKS {
+            let plan = names.locate(&target, can, now, now, u64::from(seed));
+            assert_eq!(plan.hops.len(), 1);
+        }
+        println!(
+            "one look in the cache, {label}: {:.0} ns",
+            started.elapsed().as_nanos() as f64 / f64::from(LOOKS)
+        );
+    }
+    const CALLS: usize = 2_000;
+    const ROUNDS: usize = 5;
+    println!("target                         core us/call (each round)");
+    for (label, uri, srv) in [
+        ("by address", "sip:m0@198.51.100.1:5060", None),
+        (
+            "by name with its port",
+            "sip:m0@desk.example.net:5060",
+            None,
+        ),
+        (
+            "by name, SRV",
+            "sip:m0@pbx.example.net;transport=udp",
+            Some("pbx.example.net"),
+        ),
+    ] {
+        let names = Names::detached(Limits::default(), false);
+        cache(&names, "desk.example.net", srv, "198.51.100.1");
+        let calling = Calling {
+            options: Options {
+                names: Some(true),
+                ..Options::default()
+            },
+            names: Some(names),
+            ..Calling::default()
+        };
+        let mut bench = Bench::dialing(vec![Target::from(uri)], calling);
+        let mut times = Vec::new();
+        for round in 0..ROUNDS {
+            let started = Instant::now();
+            for n in 0..CALLS {
+                let n = round * CALLS + n;
+                let (invites, _) = bench.ring(n, 1);
+                bench.answer_first(n, &invites);
+            }
+            times.push(started.elapsed().as_secs_f64() * 1e6 / CALLS as f64);
+            bench.advance(Duration::from_secs(40));
+        }
+        assert_eq!(bench.core.calls(), 0, "every call has ended");
+        let times: Vec<String> = times.iter().map(|time| format!("{time:.1}")).collect();
+        println!("{label:<30} {}", times.join(" "));
         bench.advance(Duration::from_secs(200));
         assert_eq!(bench.core.held(), Holding::default());
     }

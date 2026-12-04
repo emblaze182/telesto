@@ -131,15 +131,16 @@ At 6,000 legs a core the cores were full and packets were late, so that is past 
 
 ## How it is checked
 
-- **534 saved tests,** many of them end to end over real sockets, with RFC 4475's torture messages for the parser.
+- **662 saved tests,** many of them end to end over real sockets, with RFC 4475's torture messages for the parser.
 - **A chaos test** that runs thousands of calls between simulated phones over a simulated network that loses, repeats, delays and reorders packets. Phones cancel, reject, ring for ever, answer just as the caller cancels, and vanish without a word; a second phone answers as well; modules hold calls and give callees up; the server drains partway. At the end every caller must have its answer and the core must hold nothing. The long form, 3,000 calls a run with a new seed each time, settled in 60 of 60 runs.
-- **Fuzzing** of the parser, the signalling core and streams, with 200 recorded call flows as seeds.
+- **Fuzzing** of the parser, the signalling core, streams, the DNS reader and the certificate reader, with 200 recorded call flows as seeds.
 - **Dependency checks** on every lint run: known vulnerabilities, sources and licences.
-- **No `unsafe` code in 12 of the 14 crates.** The two that have it, `media-relay` and `udp-batch`, use it for Linux system calls.
+- **No `unsafe` code in 13 of the 16 crates.** The three that have it use it for Linux system calls: `media-relay` and `udp-batch`, and the `telesto` program in `sip-server` to wait for signals.
 
 ## What is built
 
 - **SIP:** UDP, TCP and TLS 1.3 with mutual authentication, `sips:` both ways, IPv4 and IPv6. Early media, reliable provisional responses, late offers, forking, session timers, re-INVITE and hold.
+- **Names:** targets by name through DNS as RFC 3263 says, each address tried in turn, with its own resolver and a cache that keeps every answer for its TTL. Certificates checked by address or by SIP domain (RFC 5922), each way.
 - **Media:** RTP and SRTP through the server, RTCP on the RTP port, and latching to the real source behind NAT.
 - **Codecs:** any codec is relayed when both sides share it. G.711, G.722 and Opus are transcoded into each other when they share none.
 - **Scripts:** a Lua script can decide where a call goes, answer it, hold it while it decides, bridge it, hear how the callee gets on and play a tone of its choosing. A changed script is taken while the server runs: new calls get it, calls in progress keep theirs.
@@ -155,6 +156,7 @@ Not built yet: configuration files, registration, a SIP proxy in front for TCP a
 | `sip-message` | SIP message parser and builder |
 | `sip-transaction` | the transaction layer |
 | `sip-dialog` | dialogs and session timers |
+| `sip-dns` | DNS for SIP: the message format, a cache by TTL, and the RFC 3263 lookup |
 | `sdp` | SDP |
 | `srtp` | SRTP and SRTCP |
 | `audio` | linear audio between codecs: G.711, G.722, conversion between 8 and 16 kHz |

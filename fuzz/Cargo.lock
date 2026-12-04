@@ -587,6 +587,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sip-dns"
+version = "0.1.0"
+
+[[package]]
 name = "sip-message"
 version = "0.1.0"
 dependencies = [
@@ -604,10 +608,12 @@ dependencies = [
  "mio",
  "ring",
  "rustls",
+ "rustls-webpki",
  "script",
  "session",
  "signal",
  "sip-dialog",
+ "sip-dns",
  "sip-message",
  "sip-transaction",
  "socket2",
@@ -671,6 +677,7 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "session",
+ "sip-dns",
  "sip-message",
  "sip-server",
  "srtp",

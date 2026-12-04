@@ -377,16 +377,25 @@ pub enum Action {
 /// call to it may take.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Target {
-    /// `"sip:user@address"`, with `;transport=tcp` or `tls` for those;
-    /// `None` for the node's route, as dialed.
+    /// `"sip:user@address"`, with `;transport=tcp` or `tls` for those, or
+    /// `"sip:user@host"` with a name, where names are looked up
+    /// (`Options::names`); `None` for the node's route, as dialed.
     pub uri: Option<String>,
     pub options: Options,
+    /// The domain its certificate must name over TLS where it does not
+    /// name the target's host (`Check::Domain`): the operator's word for a
+    /// peer whose certificate deviates from its name.
+    pub tls_name: Option<String>,
 }
 
 impl Target {
     /// The node's route, as dialed, with these options.
     pub fn route(options: Options) -> Self {
-        Self { uri: None, options }
+        Self {
+            uri: None,
+            options,
+            tls_name: None,
+        }
     }
 
     /// A URI, with these options.
@@ -394,6 +403,7 @@ impl Target {
         Self {
             uri: Some(uri.to_string()),
             options,
+            tls_name: None,
         }
     }
 }
@@ -404,8 +414,36 @@ impl From<&str> for Target {
     }
 }
 
-/// How long a call to a target may take. Each that is `None` is the
-/// node's (its settings); a callee is given up when its time is up.
+/// What a callee's certificate must show over TLS, beside encryption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    /// Nothing: any certificate.
+    Nothing,
+    /// A chain to the node's roots that holds now.
+    Chain,
+    /// That, and the address connected to among its IP addresses.
+    Address,
+    /// That, and the target's host, or its `tls_name`, among its SIP
+    /// domain identities (RFC 5922).
+    Domain,
+}
+
+impl Check {
+    /// The check named `none`, `chain`, `address` or `domain`.
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "none" => Self::Nothing,
+            "chain" => Self::Chain,
+            "address" => Self::Address,
+            "domain" => Self::Domain,
+            _ => return None,
+        })
+    }
+}
+
+/// How a call to a target is made, and how long it may take. Each that
+/// is `None` is the node's (its settings); a callee is given up when its
+/// time is up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     /// For its answer, from when it is dialed; then it is given up as
@@ -420,6 +458,13 @@ pub struct Options {
     /// shorten the node's time for a connection, which every call to
     /// that address shares.
     pub connect: Option<Duration>,
+    /// Whether a target's host may be a name, looked up in DNS (RFC
+    /// 3263); where it may not, such a target cannot be dialed.
+    pub names: Option<bool>,
+    /// What its certificate must show over TLS; where `None`, a name
+    /// target's domain, and an address target's address or, for the
+    /// route, its name.
+    pub tls: Option<Check>,
 }
 
 impl Options {
@@ -429,6 +474,8 @@ impl Options {
             ring: self.ring.or(under.ring),
             response: self.response.or(under.response),
             connect: self.connect.or(under.connect),
+            names: self.names.or(under.names),
+            tls: self.tls.or(under.tls),
         }
     }
 }

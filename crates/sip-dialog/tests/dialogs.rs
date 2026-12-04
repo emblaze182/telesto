@@ -245,6 +245,21 @@ fn uas_dialog_takes_target_and_route_set_from_the_invite() {
     assert_eq!(harness.layer.state(id), Some(State::Confirmed));
 }
 
+/// The flow a dialog's messages go on can be moved: where its peer's
+/// name is found anew by DNS.
+#[test]
+fn a_dialog_s_flow_can_be_moved() {
+    let mut harness = Harness::new();
+    let invite = peer_invite();
+    let id = harness
+        .layer
+        .uas_create(&parse(&invite), b"us", OUR_CONTACT, 7, false)
+        .unwrap();
+    assert_eq!(harness.layer.flow(id), Some(7));
+    harness.layer.set_flow(id, 9);
+    assert_eq!(harness.layer.flow(id), Some(9));
+}
+
 #[test]
 fn uas_needs_a_contact_and_a_unique_dialog() {
     let mut harness = Harness::new();

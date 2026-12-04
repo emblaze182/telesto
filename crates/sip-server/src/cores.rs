@@ -349,6 +349,13 @@ pub fn run_cores(
     })
 }
 
+impl Mesh {
+    /// What wakes this core.
+    pub(crate) fn waker(&self) -> Arc<mio::Waker> {
+        self.wakers[usize::from(self.me)].clone()
+    }
+}
+
 /// Each core's ends of the queues between `wakers.len()` cores.
 fn meshes(steering: &Steering, wakers: &[Arc<mio::Waker>]) -> Vec<Mesh> {
     let count = wakers.len();

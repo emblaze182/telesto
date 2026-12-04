@@ -9,6 +9,8 @@
 2. It places the call to `--route`, keeping the user the caller dialled,
    or does what the [script](scripting.md) says. Its INVITE carries the
    caller's codecs, followed by any codec it could transcode them to.
+   A target whose host is a name is first looked up in DNS, where
+   [names](options.md#names) are on, and its addresses tried in turn.
 3. Ringing (180) is passed back to the caller as signalling. Early
    media (183 with SDP) is passed back and its audio is carried.
 4. The callee's 200 OK is answered to the caller, and both sides are

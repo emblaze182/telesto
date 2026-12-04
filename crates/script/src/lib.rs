@@ -24,7 +24,7 @@
 //! | `call.secure` | The call came to a `sips:` URI over TLS |
 //! | `call.caller` | The caller's leg |
 //! | `call:dial(target, ms)` | For a new call: sends it on, as dialed with `call.to` or nothing, or to `"sip:user@address"`, or to a list of them called at once; waits for the answer and gives the leg of the callee that answered first. When none comes, `nil` and why, and the script goes on with the call; with a time, `nil, "timeout"` when it is up, and the callees are given up |
-//! | `call:dial(target, options)` | The same with options for calling in place of the time, for every target: `{ ring = ms, response = ms, connect = ms }`. A target in a table with its URI first has its own, which come first: `{ "sip:...;transport=tls", ring = ms }`. Each gives one callee up when its time is up. A list longer than the node takes, or an option that cannot be, is an error of the script |
+//! | `call:dial(target, options)` | The same with options for calling in place of the time, for every target: `{ ring = ms, response = ms, connect = ms, names = true, tls = "domain", tls_name = "sip.example.com" }`. A target in a table with its URI first has its own, which come first: `{ "sip:...;transport=tls", ring = ms }`. Each time gives one callee up when it is up; `names` lets a target's host be a name, looked up in DNS; `tls` is what its certificate must show, `"none"`, `"chain"`, `"address"` or `"domain"`, and `tls_name` the domain it must name in place of the host. A list longer than the node takes, or an option that cannot be, is an error of the script |
 //! | `call:start(target, options)` | Starts the call to a target, or a list, and comes back at once; what becomes of the callees comes from `call:wait` |
 //! | `call:giveup(cause)` | Gives the callees up, those called or the one joined |
 //! | `call:answer()` | The node answers the call itself; gives the caller's leg, or `nil` |
@@ -121,7 +121,7 @@ use mlua::{
     Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Thread, ThreadStatus,
     Value, VmState,
 };
-use signal::{Actions, Cause, Kind, Module, Options, Signal, Target, Verdict};
+use signal::{Actions, Cause, Check, Kind, Module, Options, Signal, Target, Verdict};
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -216,19 +216,36 @@ function Call:answer()
   end
   return self.caller
 end
--- Options for calling, each a time in milliseconds.
-local OPTIONS = { ring = true, response = true, connect = true }
+-- Options for calling: times in milliseconds, whether a host may be a
+-- name, and what a certificate must show.
+local TIMES = { ring = true, response = true, connect = true }
+local OPTIONS = { "ring", "response", "connect", "names", "tls", "tls_name" }
+local CHECKS = { none = true, chain = true, address = true, domain = true }
 
 -- The options named in `given` into `into`. An error at the script's
 -- line, `level` up from here, where one is wrong.
 local function option_values(given, into, level)
   for name, value in pairs(given) do
     if type(name) ~= "number" then
-      if not OPTIONS[name] then
-        error("dial: no option '" .. tostring(name) .. "': ring, response or connect", level)
-      end
-      if math_type(value) ~= "integer" or value < 1 or value > 4294967295 then
-        error("dial: " .. name .. " is a time in whole milliseconds, 1 or more", level)
+      if TIMES[name] then
+        if math_type(value) ~= "integer" or value < 1 or value > 4294967295 then
+          error("dial: " .. name .. " is a time in whole milliseconds, 1 or more", level)
+        end
+      elseif name == "names" then
+        if type(value) ~= "boolean" then
+          error("dial: names is true or false", level)
+        end
+      elseif name == "tls" then
+        if not CHECKS[value] then
+          error("dial: tls is \"none\", \"chain\", \"address\" or \"domain\"", level)
+        end
+      elseif name == "tls_name" then
+        if type(value) ~= "string" or value == "" then
+          error("dial: tls_name is a domain, as \"sip.example.com\"", level)
+        end
+      else
+        error("dial: no option '" .. tostring(name)
+          .. "': ring, response, connect, names, tls or tls_name", level)
       end
       into[name] = value
     end
@@ -245,7 +262,8 @@ end
 -- One target for the node: its URI, or none for the node's route, with
 -- its options over the call's.
 local function entry_of(call, each, base, level)
-  local entry = { ring = base.ring, response = base.response, connect = base.connect }
+  local entry = {}
+  for _, name in ipairs(OPTIONS) do entry[name] = base[name] end
   if each == nil or each == call.to then return entry end
   if type(each) == "string" then
     entry.uri = each
@@ -288,8 +306,9 @@ local function send(call, target, options, level)
     list[1] = entry_of(call, target, base, level + 1)
   end
   local only = list[1]
-  if #list == 1 and only.uri == nil and only.ring == nil and only.response == nil
-      and only.connect == nil then
+  local plain = only ~= nil and only.uri == nil
+  for _, name in ipairs(OPTIONS) do plain = plain and only[name] == nil end
+  if #list == 1 and plain then
     -- As dialed, by the node's route: said for a call that is held.
     return route(call.id)
   end
@@ -637,13 +656,17 @@ impl Script {
                             .get::<Option<u32>>(name)?
                             .map(|ms| Duration::from_millis(u64::from(ms))))
                     };
+                    let tls: Option<String> = entry.get("tls")?;
                     targets.push(Target {
                         uri: entry.get("uri")?,
                         options: Options {
                             ring: time("ring")?,
                             response: time("response")?,
                             connect: time("connect")?,
+                            names: entry.get("names")?,
+                            tls: tls.as_deref().and_then(Check::named),
                         },
+                        tls_name: entry.get("tls_name")?,
                     });
                 }
                 if let Ok(call) = u64::try_from(call) {

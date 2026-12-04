@@ -2188,3 +2188,47 @@ fn a_call_the_node_answered_is_passed_on_to_several_and_the_first_to_answer_is_j
     // Two endpoints for the caller's and the joined callee's audio.
     assert_eq!(media.live.len(), 2);
 }
+
+/// A callee tried at an address of the other family (RFC 3263 4.3, a
+/// name with both) is offered again: its relay endpoints are let go and
+/// new ones taken in that family, and it starts again. Not once it has
+/// said anything, and not where the family is the same.
+#[test]
+fn a_callee_redialed_in_the_other_family_is_offered_again() {
+    let mut s = setup();
+    let before: Vec<u64> = s.call.endpoints(s.callee).iter().map(|e| e.id).collect();
+    let mut out = Vec::new();
+    s.call.redial(s.callee, Family::V4, &mut s.media, &mut out);
+    assert!(out.is_empty(), "{out:?}");
+    s.call.redial(s.callee, Family::V6, &mut s.media, &mut out);
+    let commands = legs_commands(&out);
+    let [(leg, Command::Start(Some(offer)))] = &commands[..] else {
+        panic!("{out:?}")
+    };
+    assert_eq!(*leg, s.callee);
+    let written = s.callee_sip.write_offer(offer).to_owned();
+    assert!(written.contains("c=IN IP6 2001:db8::1\r\n"), "{written}");
+    for id in &before {
+        assert!(!s.media.live.contains(id), "endpoint {id} let go");
+    }
+    let after: Vec<u64> = s.call.endpoints(s.callee).iter().map(|e| e.id).collect();
+    assert_eq!(after.len(), before.len());
+    assert!(after.iter().all(|id| s.media.live.contains(id)));
+    assert_eq!(s.call.leg_state(s.callee), Some(LegState::Connecting));
+
+    // Once it rang, it stays as it is.
+    let answer = s
+        .callee_sip
+        .read_answer(peer_answer(5000, PEER_KEY).as_bytes())
+        .unwrap();
+    out.clear();
+    s.call.event(
+        s.callee,
+        Event::Progress(Some(answer)),
+        &mut s.media,
+        &mut out,
+    );
+    out.clear();
+    s.call.redial(s.callee, Family::V4, &mut s.media, &mut out);
+    assert!(out.is_empty(), "{out:?}");
+}

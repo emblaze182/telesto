@@ -17,6 +17,14 @@
 //! That module follows about half the calls and leaves some of
 //! them again, and a second one watches every call's events.
 //!
+//! Now and then the module sends a call to a callee by name. The node's
+//! DNS answers soon, late or not at all, as its worker would; some names
+//! lead to the callee only, some to a dead address first or after it, one
+//! by SRV, one to nothing; answers are kept from no time to a minute,
+//! so most are asked again, and an expired one serves where its refresh
+//! fails (RFC 8767). A callee by name goes on to its next address on
+//! a 503 or silence (RFC 3263 4.3).
+//!
 //! A seed runs one to four cores. A datagram reaches the core its
 //! source address picks, as the kernel's port sharing does; a message for
 //! another core's call goes to it through a queue that delays, reorders
@@ -53,9 +61,11 @@
 //! `CHAOS_SEED=<seed>` draws the same faults again.
 
 use session::{Endpoint, Family, Media, MediaError};
-use signal::{Actions, Cause, Kind, Module, Reply, Signal, SignalId, Verdict};
+use signal::{Actions, Cause, Kind, Module, Options, Reply, Signal, SignalId, Target, Verdict};
+use sip_dns::{Data, Key, Limits, Name, Outcome, Srv};
+use sip_server::names::Names;
 use sip_server::{
-    Admission, Config, Core, Flow, Forward, Hold, Holding, Protocol, SessionTimers, Stats,
+    Admission, Calling, Config, Core, Flow, Forward, Hold, Holding, Protocol, SessionTimers, Stats,
     Steering, Transport,
 };
 use srtp::{MasterKey, Suite};
@@ -90,6 +100,34 @@ fn callee_address() -> SocketAddr {
 /// A system that sends MESSAGEs outside any session. No phone lives here.
 fn system_address() -> SocketAddr {
     "10.255.255.255:5060".parse().unwrap()
+}
+
+/// Where some names lead too, before or after the callee: nothing
+/// lives there.
+fn dead_address() -> &'static str {
+    "198.51.100.99"
+}
+
+/// What the node's DNS has for `key`: the callee's host, by its names.
+fn zone(key: &Key) -> Outcome {
+    let records = |data: Vec<Data>| Outcome::Records {
+        ttl: 0,
+        records: data,
+    };
+    let a = |address: &str| Data::A(address.parse().unwrap());
+    let callee = callee_address().ip().to_string();
+    match (key.name.as_str(), key.rtype) {
+        ("one.chaos.test" | "host.chaos.test", sip_dns::wire::A) => records(vec![a(&callee)]),
+        ("two.chaos.test", sip_dns::wire::A) => records(vec![a(dead_address()), a(&callee)]),
+        ("back.chaos.test", sip_dns::wire::A) => records(vec![a(&callee), a(dead_address())]),
+        ("_sip._udp.pbx.chaos.test", sip_dns::wire::SRV) => records(vec![Data::Srv(Srv {
+            priority: 10,
+            weight: 0,
+            port: callee_address().port(),
+            target: Name::new("host.chaos.test").unwrap(),
+        })]),
+        _ => Outcome::Nothing { ttl: Some(60) },
+    }
 }
 
 fn caller_address(n: usize) -> SocketAddr {
@@ -380,8 +418,28 @@ impl Module for Passer {
                 // Now and then the module says where the new call goes:
                 // to the callee by its address, or nowhere one can go.
                 match self.rng.range(0, 99) {
-                    0..=9 => {
+                    0..=4 => {
                         actions.dial(call, &format!("sip:{user}@{}", callee_address()));
+                        self.watched.borrow_mut().sent_on += 1;
+                    }
+                    // By name: to the callee, to a dead address first, to
+                    // the callee first with little time to answer, by SRV,
+                    // or to a name with no address.
+                    5..=9 => {
+                        let (host, response) = match self.rng.range(0, 4) {
+                            0 => ("one.chaos.test:5060", None),
+                            1 => ("two.chaos.test:5060", None),
+                            2 => ("back.chaos.test:5060", Some(self.rng.range(300, 4_000))),
+                            3 => ("pbx.chaos.test;transport=udp", None),
+                            _ => ("none.chaos.test:5060", None),
+                        };
+                        let options = Options {
+                            names: Some(true),
+                            response: response.map(Duration::from_millis),
+                            ..Options::default()
+                        };
+                        let uri = format!("sip:{user}@{host}");
+                        actions.dial_all(call, vec![Target::with(&uri, options)]);
                         self.watched.borrow_mut().sent_on += 1;
                     }
                     10..=11 => actions.dial(call, "sip:nobody@not-an-address"),
@@ -1925,6 +1983,15 @@ struct Run {
     drain: Option<(u64, u64)>,
     drain_started: Option<u64>,
     drain_ended: bool,
+    /// The node's DNS: its cache, and the answers on their way, each with
+    /// when it comes and its TTL, `None` for a question that failed.
+    names: Names,
+    dns: Vec<(u64, Key, Option<u32>)>,
+    dns_rng: Rng,
+    dns_counts: (u64, u64),
+    /// INVITEs the core sent to the dead address, and to the callee by
+    /// name after it (`dead_address`).
+    to_dead: u64,
 }
 
 #[derive(Default, Clone)]
@@ -2009,6 +2076,7 @@ impl Run {
             .unwrap_or_else(|| Rng::new(seed ^ 0x636F_7265_7300_0000).range(1, 4) as u8)
             .max(1);
         let steering = Steering::seeded(count, seed);
+        let names = Names::detached(Limits::default(), false);
         let cores = (0..count)
             .map(|number| {
                 let consumer = Consumer {
@@ -2041,7 +2109,10 @@ impl Run {
                             drops_hold,
                             ..Admission::default()
                         },
-                        calling: Default::default(),
+                        calling: Calling {
+                            names: Some(names.clone()),
+                            ..Calling::default()
+                        },
                     },
                     Out::default(),
                     start,
@@ -2139,7 +2210,60 @@ delay up to {max_delay} ms, {} phones cut off for a while",
             drain,
             drain_started: None,
             drain_ended: false,
+            names,
+            dns: Vec::new(),
+            dns_rng: Rng::new(seed ^ 0x646E_7300_0000_0000),
+            dns_counts: (0, 0),
+            to_dead: 0,
         }
+    }
+
+    /// The questions the cores asked go out, and the answers due come
+    /// back, as the node's worker has them: most within 300 ms, some only
+    /// within its 5 s, some failed; each kept from no time to a minute, so
+    /// most dials by name ask again, and some meet a refresh that fails.
+    /// The cores are told.
+    fn dns_turn(&mut self) {
+        for key in self.names.take_asks() {
+            let rng = &mut self.dns_rng;
+            let (after, ttl) = match rng.range(0, 99) {
+                0..=79 => (
+                    rng.range(0, 300),
+                    Some([0, 1, 5, 60][rng.range(0, 3) as usize]),
+                ),
+                80..=89 => (rng.range(1_000, 5_000), Some(5)),
+                _ => (rng.range(0, 5_000), None),
+            };
+            self.dns.push((self.now + after, key, ttl));
+        }
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.dns)
+            .into_iter()
+            .partition(|(at, ..)| *at <= self.now);
+        self.dns = later;
+        if due.is_empty() {
+            return;
+        }
+        let now = self.instant(self.now);
+        for (_, key, ttl) in due {
+            match ttl {
+                Some(ttl) => {
+                    self.dns_counts.0 += 1;
+                    let outcome = match zone(&key) {
+                        Outcome::Records { records, .. } => Outcome::Records { ttl, records },
+                        other => other,
+                    };
+                    self.names.answered(&key, outcome, now);
+                }
+                None => {
+                    self.dns_counts.1 += 1;
+                    self.names.failed(&key, now);
+                }
+            }
+        }
+        for core in &mut self.cores {
+            core.names_changed(now, &mut self.media);
+        }
+        self.flush_core();
     }
 
     fn instant(&self, ms: u64) -> Instant {
@@ -2214,6 +2338,9 @@ delay up to {max_delay} ms, {} phones cut off for a while",
     /// Notes what the core sent, and checks RFC 3261 section 15: no BYE to
     /// the caller between our 2xx and its ACK, until the 2xx runs out.
     fn observe_core(&mut self, bytes: &[u8], to: SocketAddr) {
+        if to.ip().to_string() == dead_address() && bytes.starts_with(b"INVITE ") {
+            self.to_dead += 1;
+        }
         let Some(n) = self.call_of(core_address(), to, bytes) else {
             return;
         };
@@ -2507,6 +2634,7 @@ delay up to {max_delay} ms, {} phones cut off for a while",
         }
         add(self.silences.iter().map(|(at, _)| *at).min());
         add(self.messages.first().copied());
+        add(self.dns.iter().map(|(at, ..)| *at).min());
         if let Some((from, until)) = self.drain {
             if self.drain_started.is_none() {
                 add(Some(from));
@@ -2627,6 +2755,7 @@ network {:?}, callers {:?}, callees {:?}",
                 core.timers(now, &mut self.media);
             }
             self.flush_core();
+            self.dns_turn();
             self.drain_turn();
             self.deliver_handed();
             for n in 0..self.callers.len() {
@@ -2671,10 +2800,16 @@ network {:?}, callers {:?}, callees {:?}",
                 }
             }
         }
+        // What the cores asked after their last turn.
+        self.dns_turn();
         println!(
-            "chaos: {steps} steps, {} simulated s, network {:?}",
+            "chaos: {steps} steps, {} simulated s, network {:?}, DNS {} answered, {} failed, \
+{} INVITEs to a dead address",
             self.now / 1000,
-            self.network.counts
+            self.network.counts,
+            self.dns_counts.0,
+            self.dns_counts.1,
+            self.to_dead
         );
     }
 

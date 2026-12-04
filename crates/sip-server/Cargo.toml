@@ -19,6 +19,11 @@ media-relay = { path = "../media-relay" }
 ring = { version = "0.17", default-features = false }
 # TLS 1.3 on streams, on ring as for QUIC.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# The chain of a certificate checked apart from its name, for RFC 5922's
+# names, which the TLS library does not read; the one it runs on.
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+# DNS for names: the format, the cache, RFC 3263.
+sip-dns = { path = "../sip-dns" }
 session = { path = "../session" }
 script = { path = "../script" }
 signal = { path = "../signal" }

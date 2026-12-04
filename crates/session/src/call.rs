@@ -532,6 +532,46 @@ impl Call {
         }
     }
 
+    /// Offers a callee again for an attempt at an address in another
+    /// family (RFC 3263 4.3, a name with addresses in both): its relay
+    /// endpoints are let go, new ones taken in `family`, and it starts
+    /// again with the new offer. Only a callee being called that has said
+    /// nothing yet; one with a late offer has no endpoints, and starts
+    /// again with none.
+    pub fn redial<M: Media>(
+        &mut self,
+        callee: LegId,
+        family: Family,
+        media: &mut M,
+        out: &mut Vec<Action>,
+    ) {
+        if self.role(callee) != Some(Role::Callee)
+            || self.leg_state(callee) != Some(LegState::Connecting)
+            || self.legs[callee].family == Some(family)
+            || self.legs[callee].early.is_some()
+            || self.legs[callee].remote.is_some()
+        {
+            return;
+        }
+        self.legs[callee].family = Some(family);
+        if self.offerer.is_none() {
+            return out.push(Action::Leg(callee, Command::Start(None)));
+        }
+        let Some(caller) = self.caller() else { return };
+        self.release(callee, media);
+        match self.offer_for(caller, callee, media) {
+            Ok(offer) => {
+                self.legs[callee].sent = Some(offer.clone());
+                out.push(Action::Leg(callee, Command::Start(Some(offer))));
+            }
+            Err(error) => {
+                self.release(callee, media);
+                out.push(Action::Leg(callee, Command::End(cause_of(error))));
+                self.callee_ended(callee, cause_of(error), media, out);
+            }
+        }
+    }
+
     /// Answers the caller here, after `Action::Route` and in place of
     /// `dial`: this node is the far end of the call, which has no callee.
     /// The caller is answered with the first codec of its offer

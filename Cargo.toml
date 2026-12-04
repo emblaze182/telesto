@@ -11,6 +11,7 @@ members = [
   "crates/sdp",
   "crates/session",
   "crates/signal",
+  "crates/sip-dns",
   "crates/sip-dialog",
   "crates/sip-message",
   "crates/sip-server",

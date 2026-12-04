@@ -1189,7 +1189,7 @@ fn the_nodes_options_hold_where_a_target_has_none() {
         options: Options {
             ring: ms(2_000),
             response: ms(700),
-            connect: None,
+            ..Options::default()
         },
         ..Calling::default()
     };
@@ -1202,7 +1202,7 @@ fn the_nodes_options_hold_where_a_target_has_none() {
             Target::with("sip:a@198.51.100.30", own),
             "sip:b@198.51.100.31".into(),
         ],
-        calling,
+        calling.clone(),
         &[],
     );
     for (invite, to) in &invites {
@@ -1304,7 +1304,7 @@ fn a_list_longer_than_the_node_takes_is_not_called() {
     .into_iter()
     .map(Target::from)
     .collect();
-    let (_, gone, invites) = dialed(three.clone(), calling, &[]);
+    let (_, gone, invites) = dialed(three.clone(), calling.clone(), &[]);
     assert!(invites.is_empty());
     assert_eq!(*gone.borrow(), [(None, Some(Cause::Unreachable))]);
     let (_, gone, invites) = dialed(three[..2].to_vec(), calling, &[]);

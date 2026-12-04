@@ -113,6 +113,12 @@ as an interconnect with another operator.
 - **The route's certificate is checked by name.** `--route-name` is the
   name expected on it. Without it, the route's IP address is checked,
   so the certificate must then carry that address.
+- **A callee's certificate** is checked by its domain where it is
+  dialled by name, and by its address otherwise; `--tls-check-out` sets
+  one check for all. A peer's certificate needs only to lead to the
+  roots, unless `--tls-check-in` asks for its address or a domain of
+  `--tls-accept`. See
+  [What a certificate must show](options.md#what-a-certificate-must-show).
 - **Sessions are resumed** for up to `--tls-resume` seconds (an hour by
   default), and never past the peer's certificate. A resumed connection
   costs much less than a full handshake.
@@ -135,6 +141,15 @@ A call to a `sips:` URI is taken only over TLS; over UDP or TCP it gets
 Media is protected by SRTP when the caller offers it, with the keys in
 the SDP. Those keys are only as safe as the signalling that carries
 them, so use TLS for signalling wherever SRTP matters.
+
+## DNS
+
+telesto asks DNS only where `--names-out` or `--names-in` is on, or a
+script turns names on. It reads its DNS servers from
+`/etc/resolv.conf` when it starts, or takes them from `--dns-server`.
+In a container, that file is the container's. The answers are kept in
+memory and are lost when telesto stops. Nothing is asked ahead of a call:
+the first call to a name waits for DNS.
 
 ## Behind a proxy or load balancer
 

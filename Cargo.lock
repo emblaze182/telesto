@@ -879,6 +879,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sip-dns"
+version = "0.1.0"
+
+[[package]]
 name = "sip-fuzz"
 version = "0.1.0"
 dependencies = [
@@ -924,10 +928,12 @@ dependencies = [
  "rcgen",
  "ring",
  "rustls",
+ "rustls-webpki",
  "script",
  "session",
  "signal",
  "sip-dialog",
+ "sip-dns",
  "sip-message",
  "sip-transaction",
  "socket2",

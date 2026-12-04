@@ -387,7 +387,7 @@ fn did(actions: &mut Actions) -> Vec<Did> {
 /// in braces where it has any.
 fn shown(target: &Target) -> String {
     let uri = target.uri.clone().unwrap_or_else(|| "route".into());
-    let options: Vec<String> = [
+    let mut options: Vec<String> = [
         ("ring", target.options.ring),
         ("response", target.options.response),
         ("connect", target.options.connect),
@@ -395,6 +395,15 @@ fn shown(target: &Target) -> String {
     .into_iter()
     .filter_map(|(name, time)| Some(format!("{name}={}", time?.as_millis())))
     .collect();
+    if let Some(names) = target.options.names {
+        options.push(format!("names={names}"));
+    }
+    if let Some(tls) = target.options.tls {
+        options.push(format!("tls={tls:?}"));
+    }
+    if let Some(name) = &target.tls_name {
+        options.push(format!("tls_name={name}"));
+    }
     match options.is_empty() {
         true => uri,
         false => format!("{uri}{{{}}}", options.join(",")),
@@ -1461,6 +1470,39 @@ fn a_script_gives_its_targets_options() {
     assert_eq!(c.script.errors(), 0);
 }
 
+/// Names and certificate checks are options as the times are: for the
+/// call, and for a target over them; the route takes them too.
+#[test]
+fn a_script_switches_names_and_certificate_checks() {
+    let mut c = Calling::new(
+        r#"
+        function on_call(call)
+          call:dial({
+            "sip:a@peer.example.com",
+            { "sips:b@192.0.2.32", tls = "chain", names = false },
+            { "sips:c@sbc.example.net", tls_name = "edge.example.net" },
+          }, { names = true, tls = "domain" })
+        end
+    "#,
+    );
+    assert_eq!(
+        c.start(b"sip:4200@node"),
+        [Did::Dial(
+            42,
+            "sip:a@peer.example.com{names=true,tls=Domain} \
+             sips:b@192.0.2.32{names=false,tls=Chain} \
+             sips:c@sbc.example.net{names=true,tls=Domain,tls_name=edge.example.net}"
+                .into()
+        )]
+    );
+    let mut c = Calling::new("function on_call(call) call:dial(call.to, { tls = 'none' }) end");
+    assert_eq!(
+        c.start(b"sip:4200@node"),
+        [Did::Dial(42, "route{tls=Nothing}".into())]
+    );
+    assert_eq!(c.script.errors(), 0);
+}
+
 /// Options and targets that cannot be are errors at the script's line,
 /// and so is a list longer than the node takes at once.
 #[test]
@@ -1489,6 +1531,18 @@ fn wrong_options_and_too_many_targets_are_errors_of_the_script() {
         (
             "call:start('sip:a@192.0.2.31', 'fast')",
             "options are a table",
+        ),
+        (
+            "call:dial('sip:a@peer.example.com', { names = 'yes' })",
+            "names is true or false",
+        ),
+        (
+            "call:dial('sips:a@192.0.2.31', { tls = 'strict' })",
+            "tls is \"none\", \"chain\", \"address\" or \"domain\"",
+        ),
+        (
+            "call:dial({ { 'sips:a@192.0.2.31', tls_name = '' } })",
+            "tls_name is a domain",
         ),
         (
             "call:dial({ 'sip:a@192.0.2.31', 'sip:b@192.0.2.32', ring = 100 })",

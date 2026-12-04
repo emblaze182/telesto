@@ -32,6 +32,9 @@ telesto --route 192.0.2.50:5060 --advertise 192.0.2.10 \
 | `--tls-key FILE` | | Its private key, PEM or DER |
 | `--tls-ca FILE` | | The roots every peer's certificate must lead to |
 | `--route-name NAME` | the route's IP address | The name checked on the route's certificate |
+| `--tls-check-out none\|chain\|address\|domain` | by the target | What a callee's certificate must show. See below |
+| `--tls-check-in chain\|address\|listed` | `chain` | What the certificate of a connection taken must show. See below |
+| `--tls-accept DOMAIN` | | A domain a peer's certificate may name, for `--tls-check-in listed`. Repeat it for more |
 | `--tls-resume SECONDS` | `3600` | How long a TLS session may be resumed; `0` for never. Never past the peer's certificate |
 | `--max-connections N` | `1024` | Most TCP and TLS connections open at once, for the whole node |
 
@@ -39,6 +42,69 @@ Without `--tcp` and `--tls`, no connections are taken. Connections are
 still opened toward a route over TCP or TLS. TLS is TLS 1.3 only and
 mutual: both sides show a certificate. It needs all three of
 `--tls-cert`, `--tls-key` and `--tls-ca`.
+
+### What a certificate must show
+
+Every certificate must lead to the roots of `--tls-ca`. Beyond that,
+`--tls-check-out` says what a callee's must show:
+
+| Value | The callee's certificate |
+|---|---|
+| `none` | Anything: the connection is only encrypted. Nothing is checked, the roots neither |
+| `chain` | Only leads to the roots |
+| `address` | Names the IP address connected to |
+| `domain` | Names the target's host among its SIP domains (RFC 5922): its `sip:` URIs, or its DNS names where it has none, each whole, no wildcards |
+
+Without `--tls-check-out`, a target by name is checked by `domain` and
+one by address by `address`. The route keeps `--route-name`, or its
+address. A script may set the check per target, and the domain to look
+for where a certificate names another than the target's host (see
+[Options for calling](scripting.md#options-for-calling)).
+
+`--tls-check-in` says what the certificate of a connection a peer opens
+must show: `chain`, the default; `address`, the address it comes from;
+or `listed`, one of its SIP domains among those of `--tls-accept`
+(RFC 5922 7.4). A connection whose certificate does not is closed.
+
+Calls to the same address share one connection. That connection
+carries only what its certificate shows for all of them: a call whose
+check the certificate fails does not use it.
+
+## Names
+
+| Option | Default | What it does |
+|---|---|---|
+| `--names-out on\|off` | `off` | Lets a target's host be a name, looked up in DNS |
+| `--names-in on\|off` | `off` | Looks up the names in requests that come to the node, where its answers and later requests go |
+| `--dns-server ADDRESS` | those of `/etc/resolv.conf` | A DNS server, as an IP address with port 53 or its own port. Repeat it for more, up to three |
+
+With `--names-out on`, a target such as `sip:desk@pbx.example.com` is
+looked up as RFC 3263 says: NAPTR, then SRV, then A and AAAA. Each
+address is tried in turn, IPv6 first where the node has an IPv6
+address. The next is tried on 503, on a connection that fails, and on
+silence past the target's response time. Its connection and response
+times count again at each address. With `off`, such a target cannot be
+dialled, and a script may still turn names on per call or per target.
+
+With `--names-in on`, two names in a request that comes over TCP or TLS
+are looked up:
+
+- **A dialog's peer.** Our later requests in the dialog go on its
+  connection while that is open. Once it has closed, they go where its
+  top Record-Route leads, or its Contact where it has none.
+- **A response's sender.** A response that cannot reach the address its
+  request came from goes where the request's Via leads (RFC 3263 5),
+  address after address.
+
+Without it, those go only where an IP address says: the Record-Route or
+Contact where it is one, else the address the request came from.
+
+Every answer is kept in memory for its TTL. An expired one is asked
+again when it is next used, and while that answer is not back, the old
+one serves for up to a day (RFC 8767). Nothing is looked up ahead of a
+call. A DNS server that does not answer within a second gives way to
+the next; a question no server answers within five seconds has failed.
+DNSSEC is not checked.
 
 ## Cores
 

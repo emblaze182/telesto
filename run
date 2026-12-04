@@ -31,17 +31,19 @@ case "${1:-help}" in
   sip-load) shift; in_docker cargo run --release -q -p sip-load -- "$@" ;;
   sip-fuzz) shift; in_docker cargo run --release -q -p sip-fuzz -- "$@" ;;
   fuzz)
-    # Coverage-guided: ./run fuzz parser|core|cores|stream [seconds]. The corpus
-    # and findings stay in the fuzz-out volume, at fuzz/artifacts/ in the
-    # container: findings in fuzz/artifacts/<target>/.
-    target="${2:?parser, core, cores or stream}"; seconds="${3:-60}"
+    # Coverage-guided: ./run fuzz parser|core|cores|stream|dns|identity
+    # [seconds]. The corpus and findings stay in the fuzz-out volume, at
+    # fuzz/artifacts/ in the container: findings in fuzz/artifacts/<target>/.
+    target="${2:?parser, core, cores, stream, dns or identity}"; seconds="${3:-60}"
     # The parser starts from RFC 4475's messages, the core from call flows
     # (sip-fuzz --emit-seeds fuzz/seeds/core), streams and several cores from
-    # the same flows.
+    # the same flows; the DNS and certificate readers from nothing.
     seeds=crates/sip-server/tests/rfc4475
     [ "$target" = core ] && seeds=fuzz/seeds/core
     [ "$target" = stream ] && seeds=fuzz/seeds/core
     [ "$target" = cores ] && seeds=fuzz/seeds/core
+    [ "$target" = dns ] && seeds=
+    [ "$target" = identity ] && seeds=
     docker compose build -q fuzz
     docker compose run --rm fuzz-net cargo fetch --locked --manifest-path fuzz/Cargo.toml
     docker compose run --rm fuzz sh -c "mkdir -p fuzz/artifacts/corpus/$target fuzz/artifacts/$target && \

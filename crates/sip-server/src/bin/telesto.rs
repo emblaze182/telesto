@@ -16,6 +16,9 @@
 //!            [--tcp [::]:5060] [--tls [::]:5061]
 //!            [--tls-cert FILE --tls-key FILE --tls-ca FILE]
 //!            [--route-name NAME] [--max-connections 1024] [--tls-resume 3600]
+//!            [--names-out off|on] [--names-in off|on] [--dns-server ADDRESS]
+//!            [--tls-check-out none|chain|address|domain]
+//!            [--tls-check-in chain|address|listed] [--tls-accept DOMAIN]
 //!            [--drain-within 25] [--report 60]
 //! ```
 //!
@@ -36,6 +39,32 @@
 //! `--route-name` is the name to check on the route's certificate; without
 //! it, its IP address is checked. At most `--max-connections` streams are
 //! open at once.
+//!
+//! **Names.** `--names-out on` lets a target's host be a name, looked up
+//! in DNS as RFC 3263 says (NAPTR, SRV, A and AAAA), where a script says
+//! nothing (its `names` option); off, the default, such a target cannot
+//! be dialed. Each address of a name is tried in turn, on 503, a
+//! transport failure or silence. `--names-in on` looks up the names in
+//! requests that came to us: the top Record-Route or the Contact of a
+//! dialog taken over TCP or TLS, where later requests go once its
+//! connection is gone, and a Via whose response cannot reach the address
+//! it came from (RFC 3263 5). Off by default. Every answer is kept for its
+//! TTL, in memory; one whose refresh fails serves up to a day past it
+//! (RFC 8767). The DNS servers are those of `/etc/resolv.conf`, or each
+//! `--dns-server`, an address with port 53 or its own. DNSSEC is not
+//! checked.
+//!
+//! **Certificates.** `--tls-check-out` is what a callee's certificate must
+//! show over TLS, beside a chain to `--tls-ca`: `none` (encryption only),
+//! `chain`, `address` (the address connected to), or `domain` (the
+//! target's host among its SIP domains, RFC 5922). Without it, a target
+//! by name is checked by its domain and one by address by its address; the
+//! route keeps `--route-name` or its address. A script may set it per
+//! target, and `tls_name` the domain to check where a certificate
+//! deviates from the name. `--tls-check-in` is what the certificate of a
+//! connection taken must show: `chain` (the default), `address` (the
+//! address it comes from), or `listed`: one of its SIP domains among the
+//! `--tls-accept` domains (RFC 5922 7.4).
 //!
 //! `--sip-cores` runs that many signaling cores, each on its own thread,
 //! all on the same ports; each call is handled whole by one of them.
@@ -114,8 +143,8 @@
 //! ending the calls; the call records written so far are still finished.
 
 use sip_server::{
-    bind_udp, run_cores, Admission, Calling, Config, Hold, Protocol, Signals, Stop, StreamConfig,
-    Tls,
+    bind_udp, names, run_cores, Accept, Admission, Calling, Config, Hold, Protocol, Signals, Stop,
+    StreamConfig, Tls,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -126,6 +155,14 @@ fn millis(flag: &str, value: &str) -> Result<Duration, String> {
     match value.parse::<u64>() {
         Ok(ms) if ms > 0 => Ok(Duration::from_millis(ms)),
         _ => Err(format!("{flag} wants a time in milliseconds above 0")),
+    }
+}
+
+fn on_off(flag: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("{flag} wants on or off")),
     }
 }
 
@@ -156,6 +193,9 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     let mut streams = StreamConfig::default();
     let (mut tls_cert, mut tls_key, mut tls_ca, mut route_name) = (None, None, None, None);
     let mut tls_resume = sip_server::streams::RESUME_FOR;
+    let mut dns_servers: Vec<SocketAddr> = Vec::new();
+    let mut tls_check_in = None;
+    let mut tls_accept: Vec<String> = Vec::new();
     let mut drain_within = Duration::from_secs(25);
     let mut report_every = Duration::from_secs(60);
     let mut args = std::env::args().skip(1);
@@ -206,6 +246,20 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             "--ring-within" => calling.options.ring = Some(millis(&flag, &value)?),
             "--response-within" => calling.options.response = Some(millis(&flag, &value)?),
             "--connect-within" => streams.open_within = millis(&flag, &value)?,
+            "--names-out" => calling.options.names = Some(on_off(&flag, &value)?),
+            "--names-in" => calling.names_in = on_off(&flag, &value)?,
+            "--dns-server" => dns_servers.push(match value.parse::<SocketAddr>() {
+                Ok(address) => address,
+                Err(_) => SocketAddr::new(value.parse()?, 53),
+            }),
+            "--tls-check-out" => {
+                calling.options.tls = Some(
+                    signal::Check::named(&value)
+                        .ok_or("--tls-check-out wants none, chain, address or domain")?,
+                )
+            }
+            "--tls-check-in" => tls_check_in = Some(value),
+            "--tls-accept" => tls_accept.push(value.to_ascii_lowercase()),
             "--max-setup" => {
                 let calls: usize = value.parse()?;
                 if calls == 0 {
@@ -273,13 +327,25 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     if streams.tls.is_none() && (streams.tls_listen.is_some() || route_protocol == Protocol::Tls) {
         return Err("TLS needs --tls-cert, --tls-key and --tls-ca".into());
     }
+    streams.accept = match tls_check_in.as_deref() {
+        None | Some("chain") => Accept::Chain,
+        Some("address") => Accept::Address,
+        Some("listed") if !tls_accept.is_empty() => Accept::Listed(tls_accept),
+        Some("listed") => return Err("--tls-check-in listed needs --tls-accept".into()),
+        Some(_) => return Err("--tls-check-in wants chain, address or listed".into()),
+    };
+    if dns_servers.is_empty() {
+        dns_servers =
+            names::servers_of(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default());
+    }
+
     if advertise.is_empty() {
         return Err("--advertise is required".into());
     }
     if media.is_empty() {
         media = advertise.clone();
     }
-    let config = Config {
+    let mut config = Config {
         port: listen.port(),
         tcp_port: streams.tcp.map_or(listen.port(), |address| address.port()),
         tls_port: streams.tls_listen.map_or(5061, |address| address.port()),
@@ -295,10 +361,17 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         admission,
         calling,
     };
+    let most_targets = config.calling.most_targets;
     // Before any thread starts, so that every thread leaves these signals
     // to the one that waits for them.
     let stop = Arc::new(Stop::new());
     watch_signals(stop.clone(), drain_within)?;
+    // Its worker is a thread, so after the signals are set.
+    config.calling.names = Some(names::Names::start(
+        dns_servers,
+        Default::default(),
+        streams.tls.is_some(),
+    )?);
     let (relay, events) = media_relay::Relay::start(media_relay::Config {
         addresses: media,
         ports,
@@ -355,7 +428,7 @@ Give the process CAP_NET_ADMIN, or raise net.core.rmem_max to {} or more",
             modules.push(Box::new(tones::Play::new()));
             match script::Scripts::new(latest.clone()) {
                 Ok(mut scripts) => {
-                    scripts.set_most_targets(calling.most_targets);
+                    scripts.set_most_targets(most_targets);
                     modules.push(Box::new(scripts));
                 }
                 Err(error) => eprintln!("telesto: script: {error}"),
