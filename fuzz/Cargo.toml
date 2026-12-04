@@ -16,6 +16,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 session = { path = "../crates/session" }
+sip-digest = { path = "../crates/sip-digest" }
 sip-dns = { path = "../crates/sip-dns" }
 sip-message = { path = "../crates/sip-message" }
 sip-server = { path = "../crates/sip-server" }
@@ -59,6 +60,13 @@ bench = false
 [[bin]]
 name = "identity"
 path = "fuzz_targets/identity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "trunk"
+path = "fuzz_targets/trunk.rs"
 test = false
 doc = false
 bench = false

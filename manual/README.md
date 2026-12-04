@@ -13,6 +13,7 @@ script can decide what happens to each call.
 | [Starting](#starting) (this page) | The first call, and what the machine needs |
 | [Scripting](scripting.md) | Deciding where calls go in Lua: routing, answering, bridging, keys and tones |
 | [Calls and media](calls-and-media.md) | A call from start to end, ringing and early media, codecs and transcoding, hold |
+| [Trunks](trunks.md) | Registering to providers: the trunks file, digest authentication, refreshes and retries |
 | [Deployment](deployment.md) | Addresses and NAT, ports, cores, TLS, DNS, running behind a proxy and in containers |
 | [Options](options.md) | Every option of the program |
 | [Operations](operations.md) | Reports, call records, stopping, common problems |
@@ -36,12 +37,17 @@ script can decide what happens to each call.
 - **Scale on one machine:** several signalling cores and media cores on
   one set of ports.
 - **Overload:** a busy core answers new calls with 503 and Retry-After.
+- **Trunks:** registration to providers from a file of trunks, with
+  digest authentication (MD5, SHA-256 and SHA-512/256, each also as
+  `-sess`), refreshes, retries and a take-back on stopping. Every choice
+  in answering a challenge is the trunk's to make.
 - **Records:** a call record for every call, as JSON lines.
 - **Stopping:** on SIGTERM it drains: new calls go elsewhere, running
   calls go on.
 
-Not built yet: configuration files, registration, the SIP proxy in front
-for TCP and TLS, the cluster, and calls to devices on a MoQT relay.
+Not built yet: a configuration file for the options, calls out and in
+through a trunk, the SIP proxy in front for TCP and TLS, the cluster,
+and calls to devices on a MoQT relay.
 
 ## Your first call
 

@@ -127,15 +127,17 @@ At 1,000 calls a second, TCP, TLS and writing call records each cost about the s
 
 At 6,000 legs a core the cores were full and packets were late, so that is past the limit on this machine.
 
+**Trunks** (`cargo bench -p sip-server --bench core -- core/register`, and the `memory` test): a refresh with its challenge, four messages and about 1.8 KB on the wire, takes 7.2 µs of a core. A registered trunk holds about 190 bytes, and all of it is given back when the trunk goes.
+
 **SIP parser** (`cargo bench -p sip-message`): a realistic INVITE in 304 ns (2.0 GiB a second), a small response in 246 ns, and bytes that are not SIP rejected in 4 ns.
 
 ## How it is checked
 
-- **668 saved tests,** many of them end to end over real sockets, with RFC 4475's torture messages for the parser.
+- **693 saved tests,** many of them end to end over real sockets, with RFC 4475's torture messages for the parser.
 - **A chaos test** that runs thousands of calls between simulated phones over a simulated network that loses, repeats, delays and reorders packets. Phones cancel, reject, ring for ever, answer just as the caller cancels, and vanish without a word; a second phone answers as well; modules hold calls and give callees up; the server drains partway. At the end every caller must have its answer and the core must hold nothing. The long form, 3,000 calls a run with a new seed each time, settled in 60 of 60 runs.
-- **Fuzzing** of the parser, the signalling core, streams, the DNS reader and the certificate reader, with 200 recorded call flows as seeds.
+- **Fuzzing** of the parser, the signalling core, streams, the DNS reader, the certificate reader and a trunk's registration with any answers from its registrar, with 200 recorded call flows as seeds.
 - **Dependency checks** on every lint run: known vulnerabilities, sources and licences.
-- **No `unsafe` code in 14 of the 16 crates.** The two that have it, `media-relay` and `udp-batch`, use it for Linux system calls.
+- **No `unsafe` code in 15 of the 17 crates.** The two that have it, `media-relay` and `udp-batch`, use it for Linux system calls.
 
 ## What is built
 
@@ -145,9 +147,10 @@ At 6,000 legs a core the cores were full and packets were late, so that is past 
 - **Codecs:** any codec is relayed when both sides share it. G.711, G.722 and Opus are transcoded into each other when they share none.
 - **Scripts:** a Lua script can decide where a call goes, answer it, hold it while it decides, bridge it, hear how the callee gets on and play a tone of its choosing. A changed script is taken while the server runs: new calls get it, calls in progress keep theirs.
 - **Scale on one machine:** several signalling cores and several media cores on one set of ports. A busy core answers new calls with 503 and Retry-After.
+- **Trunks:** registration to providers from a file of trunks, with digest authentication (MD5, SHA-256 and SHA-512/256, each also as `-sess`; qop `auth`, `auth-int` or none), refreshes, retries with a growing wait, and a take-back on stopping. Which challenges are answered, and how, is the trunk's to say.
 - **Operations:** a call record for every call as JSON lines, and draining on SIGTERM.
 
-Not built yet: configuration files, registration, a SIP proxy in front for TCP and TLS, a cluster, and calls to devices on a MoQT relay.
+Not built yet: a configuration file for the options, calls out and in through a trunk, a SIP proxy in front for TCP and TLS, a cluster, and calls to devices on a MoQT relay.
 
 ## The crates
 
@@ -157,6 +160,7 @@ Not built yet: configuration files, registration, a SIP proxy in front for TCP a
 | `sip-transaction` | the transaction layer |
 | `sip-dialog` | dialogs and session timers |
 | `sip-dns` | DNS for SIP: the message format, a cache by TTL, and the RFC 3263 lookup |
+| `sip-digest` | digest authentication as a client: reading challenges and answering them |
 | `sdp` | SDP |
 | `srtp` | SRTP and SRTCP |
 | `audio` | linear audio between codecs: G.711, G.722, conversion between 8 and 16 kHz |

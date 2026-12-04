@@ -125,6 +125,19 @@ impl<T> Wheel<T> {
         }
     }
 
+    /// A timer of a length unlike the others, such as a random wait:
+    /// straight to the heap, so that it takes no queue from the lengths
+    /// the core uses all the time.
+    pub fn set_rare(&mut self, now: Instant, after: Duration, payload: T) {
+        self.sequence += 1;
+        self.len += 1;
+        self.heap.push(Entry {
+            due: now + after,
+            sequence: self.sequence,
+            payload,
+        });
+    }
+
     /// The earliest timer: its place and its due time.
     fn earliest(&self) -> Option<(Place, Instant)> {
         let mut best: Option<(Place, (Instant, u64))> =

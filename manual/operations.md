@@ -115,6 +115,24 @@ from the Internet, or a peer with a fault.
   and the next event is handled normally.
 - **`log(text)`** in a script writes a line to stderr.
 
+## Trunks
+
+- **At start,** a line names the trunks file, its version (its
+  SHA-256) and the trunks in it. A file that cannot be read or holds a
+  mistake stops the start, with the trunk and field at fault.
+- **When a trunk registers,** a line names the registrar's address and
+  the seconds granted. Refreshes that succeed are not logged; one that
+  succeeds after a failure is.
+- **When a registration fails,** a line says why, such as the
+  registrar's status line or "no answer from the registrar", and when it
+  is tried again.
+- **When the file changes,** a line names the new version and its
+  trunks, or says it was not taken, which version goes on, and why.
+- **When a registration is taken back,** on a change or on stopping, a
+  line says so.
+
+Passwords are never written. See [Trunks](trunks.md).
+
 ## Stopping
 
 - **SIGTERM** drains, as Kubernetes sends it before stopping a pod. New
@@ -125,6 +143,8 @@ from the Internet, or a peer with a fault.
     answered call with BYE to both sides, one in setup with CANCEL and
     503. It waits up to 2 seconds more for their answers. Their records
     say `shutdown`.
+  - Registrations to trunks are taken back with `Expires: 0` as the
+    drain starts, and their answers are waited for as calls are.
   - Set the pod's grace period above `--drain-within`.
 - **A second SIGTERM, or SIGINT,** stops at once, without ending the
   calls. The call records written so far are still finished.

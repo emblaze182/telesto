@@ -150,6 +150,17 @@ runs the script for itself. A changed script that cannot be loaded is
 not taken, and the one before goes on. See
 [Changing a script while telesto runs](scripting.md#changing-a-script-while-telesto-runs).
 
+## Trunks
+
+| Option | Default | What it does |
+|---|---|---|
+| `--trunks FILE` | off | A file of trunks, providers this node registers itself to. See [Trunks](trunks.md) |
+| `--most-trunks N` | `100` | Most trunks the file may hold. A larger file stops the start, or is not taken while running |
+| `--trunks-reload SECONDS` | `10` | How often the file is read again. A changed file takes back the trunks gone and registers the new ones. `0` for never |
+
+A trunks file that cannot be read or holds a mistake stops the start.
+Its passwords are never written to the log.
+
 ## Admission
 
 | Option | Default | What it does |

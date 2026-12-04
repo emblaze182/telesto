@@ -702,3 +702,96 @@ fn what_a_name_costs() {
         assert_eq!(bench.core.held(), Holding::default());
     }
 }
+
+/// `response` with header lines `extra` before its Content-Length.
+fn with(response: String, extra: &str) -> String {
+    response.replacen("Content-Length", &format!("{extra}Content-Length"), 1)
+}
+
+/// What trunks cost the core that registers them: the bytes it holds
+/// for each once it is registered, and the bytes on the wire for each
+/// registration with its challenge, as every refresh goes. Once the
+/// trunks are gone, so is all of it.
+#[test]
+fn what_a_trunk_costs() {
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    const TRUNKS: usize = 100;
+    const REGISTRAR: &str = "198.51.100.7:5060";
+    let mut text = String::from("return {\n");
+    for n in 0..TRUNKS {
+        text.push_str(&format!(
+            "{{ name = \"trunk-{n}\", registrar = \"sip:{REGISTRAR}\", user = \"555{n:04}\", \
+domain = \"carrier.example\", password = \"secret-{n}\" }},\n"
+        ));
+    }
+    text.push('}');
+    let trunks =
+        std::sync::Arc::new(sip_server::trunks::read(&text, "trunks.lua", TRUNKS).unwrap());
+    let none = std::sync::Arc::new(sip_server::trunks::Trunks::default());
+    let challenge = "WWW-Authenticate: Digest realm=\"carrier.example\", \
+nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", qop=\"auth\", algorithm=MD5, \
+opaque=\"FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS\"\r\n";
+    let mut bench = Bench::new();
+    let mut results = Vec::new();
+    // Eight times: the first rounds grow the core's maps and queues to
+    // their size, which settled after four or five in every run
+    // measured. A leak stays after every round, growth only after some;
+    // so the least of the last three is what a trunk holds and leaks.
+    for _ in 0..8 {
+        let base = live();
+        bench
+            .core
+            .set_trunks(trunks.clone(), bench.now, &mut bench.media);
+        let registers = std::mem::take(&mut bench.core.transport().0);
+        assert_eq!(registers.len(), TRUNKS);
+        let mut wire = 0;
+        for (register, _) in registers {
+            let challenged = with(answer(&register, "401 Unauthorized", ""), challenge);
+            let sent = bench.receive(&challenged, REGISTRAR);
+            let answered = &sent[0].0;
+            let ok = with(answer(answered, "200 OK", ""), "Expires: 3600\r\n");
+            wire += register.len() + challenged.len() + answered.len() + ok.len();
+            assert!(bench.receive(&ok, REGISTRAR).is_empty());
+        }
+        // Past Timer F: what is left is the registrations and their
+        // refresh timers.
+        bench.advance(Duration::from_secs(33));
+        assert_eq!(bench.core.registering(), TRUNKS);
+        let held = live() - base;
+
+        bench
+            .core
+            .set_trunks(none.clone(), bench.now, &mut bench.media);
+        let taken_back = std::mem::take(&mut bench.core.transport().0);
+        assert_eq!(taken_back.len(), TRUNKS);
+        for (back, _) in taken_back {
+            assert_eq!(header(&back, "Expires"), "0");
+            assert!(bench
+                .receive(&answer(&back, "200 OK", ""), REGISTRAR)
+                .is_empty());
+        }
+        // Timers are never cancelled: past the refresh each would have had.
+        bench.advance(Duration::from_secs(3_600));
+        assert_eq!(bench.core.registering(), 0);
+        assert_eq!(bench.core.held(), Holding::default());
+        results.push((held, wire, live() - base));
+    }
+    let last = &results[5..];
+    let held = last.iter().map(|&(held, ..)| held).min().unwrap();
+    let wire = last[0].1;
+    let left = last.iter().map(|&(.., left)| left).min().unwrap();
+    println!(
+        "a trunk registered: {} bytes held by its core; {} bytes on the wire for each \
+registration with its challenge; {} bytes a trunk left after it was taken back",
+        held / TRUNKS as isize,
+        wire / TRUNKS,
+        left / TRUNKS as isize
+    );
+    assert!(
+        held / (TRUNKS as isize) < 2_048,
+        "{held} bytes for {TRUNKS} trunks"
+    );
+    assert!(left <= 0, "{left} bytes stay for good");
+}

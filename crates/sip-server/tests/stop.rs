@@ -767,3 +767,139 @@ fn the_times_and_targets_of_a_call_are_the_programs_to_set() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What a registrar answers: `status` to `request`, with `extra` header
+/// lines.
+fn registrar_answer(registrar: &Phone, request: &str, status: &str, extra: &str, to: SocketAddr) {
+    let mut text = format!("SIP/2.0 {status}\r\n");
+    for name in ["Via", "From", "Call-ID", "CSeq"] {
+        text.push_str(&format!("{name}: {}\r\n", header(request, name)));
+    }
+    text.push_str(&format!(
+        "To: {};tag=reg\r\n{extra}Content-Length: 0\r\n\r\n",
+        header(request, "To")
+    ));
+    registrar.send(&text, to);
+}
+
+/// The trunks file is read at the start, each trunk registered with its
+/// challenge answered, a changed file followed, and on SIGTERM every
+/// registration taken back before telesto exits. A file with a mistake
+/// stops the start, and its password is never said.
+#[test]
+fn trunks_register_follow_their_file_and_are_taken_back_on_sigterm() {
+    let dir = records_dir("trunks");
+    let registrar = Phone::new();
+    let file = dir.join("trunks.lua");
+    let trunk = |name: &str, user: &str| {
+        format!(
+            "{{ name = \"{name}\", registrar = \"sip:{}\", user = \"{user}\", password = \"hush\", expires = 300 }}",
+            registrar.me
+        )
+    };
+    std::fs::write(&file, format!("return {{ {} }}", trunk("carrier", "100"))).unwrap();
+    let callee = Phone::new();
+    let mut node = Node::start(
+        callee.me,
+        &dir,
+        38_800,
+        &["--trunks", file.to_str().unwrap(), "--trunks-reload", "1"],
+    );
+    let first = registrar.expect("REGISTER ").expect("a REGISTER");
+    assert_eq!(header(&first, "Expires"), "300");
+    registrar_answer(
+        &registrar,
+        &first,
+        "401 Unauthorized",
+        "WWW-Authenticate: Digest realm=\"test\", nonce=\"1\", qop=\"auth\"\r\n",
+        node.sip,
+    );
+    let second = registrar
+        .expect("REGISTER ")
+        .expect("the answered REGISTER");
+    assert!(header(&second, "Authorization").contains("username=\"100\""));
+    registrar_answer(&registrar, &second, "200 OK", "Expires: 300\r\n", node.sip);
+
+    // A second trunk in the file.
+    std::fs::write(
+        &file,
+        format!(
+            "return {{ {}, {} }}",
+            trunk("carrier", "100"),
+            trunk("other", "200")
+        ),
+    )
+    .unwrap();
+    let third = registrar
+        .expect("REGISTER ")
+        .expect("the new trunk's REGISTER");
+    assert!(header(&third, "To").contains("sip:200@"), "{third}");
+    registrar_answer(&registrar, &third, "200 OK", "Expires: 300\r\n", node.sip);
+
+    node.signal("TERM");
+    let mut taken_back = Vec::new();
+    for _ in 0..2 {
+        let back = registrar
+            .expect("REGISTER ")
+            .expect("a REGISTER taking it back");
+        assert_eq!(header(&back, "Expires"), "0");
+        taken_back.push(header(&back, "To").to_string());
+        registrar_answer(&registrar, &back, "200 OK", "", node.sip);
+    }
+    taken_back.sort();
+    assert!(taken_back[0].contains("sip:100@") && taken_back[1].contains("sip:200@"));
+    let status = node
+        .exited_within(Duration::from_secs(5))
+        .expect("telesto exits once its trunks are taken back");
+    assert!(status.success(), "{status}");
+    let (_, said) = node.exit_and_said();
+    assert!(said.contains("trunks.lua, version "), "{said}");
+    assert!(said.contains("1 trunk (carrier)"), "{said}");
+    assert!(said.contains("2 trunks (carrier, other)"), "{said}");
+    assert!(said.contains("trunk carrier: registered at "), "{said}");
+    assert!(said.contains("trunk other: taken back"), "{said}");
+    assert!(!said.contains("hush"), "{said}");
+
+    // A mistake stops the start, without the password.
+    std::fs::write(
+        &file,
+        format!(
+            "return {{ {}, {} }}",
+            trunk("carrier", "100"),
+            trunk("carrier", "200")
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_telesto"))
+        .args(["--listen", "127.0.0.1:0", "--advertise", "127.0.0.1"])
+        .args(["--route", &callee.me.to_string()])
+        .args(["--trunks", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains("trunks.lua: trunk 2 (carrier): the name is another trunk's too"),
+        "{said}"
+    );
+    assert!(!said.contains("hush"), "{said}");
+    // More than --most-trunks.
+    std::fs::write(
+        &file,
+        format!(
+            "return {{ {}, {} }}",
+            trunk("carrier", "100"),
+            trunk("other", "200")
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_telesto"))
+        .args(["--listen", "127.0.0.1:0", "--advertise", "127.0.0.1"])
+        .args(["--route", &callee.me.to_string()])
+        .args(["--trunks", file.to_str().unwrap(), "--most-trunks", "1"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("2 trunks, more than the 1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

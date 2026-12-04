@@ -113,6 +113,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod data;
 mod reload;
 
 pub use reload::{Latest, Scripts, Version};

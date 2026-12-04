@@ -13,6 +13,7 @@
 //!            [--info-unclaimed 501|200]
 //!            [--cdr DIR] [--node NAME] [--cdr-rotate 300] [--cdr-max-mb 64]
 //!            [--script FILE] [--script-reload 10]
+//!            [--trunks FILE] [--most-trunks 100] [--trunks-reload 10]
 //!            [--tcp [::]:5060] [--tls [::]:5061]
 //!            [--tls-cert FILE --tls-key FILE --tls-ca FILE]
 //!            [--route-name NAME] [--max-connections 1024] [--tls-resume 3600]
@@ -119,6 +120,16 @@
 //! changes. Write a new version whole and rename it over the file, as a
 //! ConfigMap is changed, so that half a file is never read.
 //!
+//! `--trunks` names a file of trunks, providers this node registers
+//! itself to (the `trunks` module of the library says what it holds and
+//! how registration goes). It is read at the start, and one that cannot be
+//! read, holds a mistake or more than `--most-trunks` trunks (100) stops
+//! the start; its passwords are never said. It is read again every
+//! `--trunks-reload` seconds (10; 0 for never): a changed file takes
+//! back the trunks gone, registers the new ones and registers a changed
+//! one anew, and one that cannot be taken leaves the trunks as they were.
+//! A drain takes every registration back before the node exits.
+//!
 //! `--check FILE` tries a script as a node would, at its start or when
 //! the file changes, and says whether it loads and its version; it
 //! starts nothing and needs no other option. It exits with 0 if the
@@ -194,6 +205,9 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     let mut cdr_dir: Option<std::path::PathBuf> = None;
     let mut script_file: Option<std::path::PathBuf> = None;
     let mut script_reload = Duration::from_secs(10);
+    let mut trunks_file: Option<std::path::PathBuf> = None;
+    let mut most_trunks = sip_server::trunks::MOST_TRUNKS;
+    let mut trunks_reload = Duration::from_secs(10);
     let mut check: Option<std::path::PathBuf> = None;
     let mut cdr_config = cdr::Config::default();
     let mut streams = StreamConfig::default();
@@ -312,6 +326,15 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             "--script" => script_file = Some(value.into()),
             "--check" => check = Some(value.into()),
             "--script-reload" => script_reload = Duration::from_secs(value.parse()?),
+            "--trunks" => trunks_file = Some(value.into()),
+            "--most-trunks" => {
+                most_trunks = value
+                    .parse()
+                    .ok()
+                    .filter(|&most: &usize| most > 0)
+                    .ok_or("--most-trunks wants a number of trunks above 0")?;
+            }
+            "--trunks-reload" => trunks_reload = Duration::from_secs(value.parse()?),
             "--node" => cdr_config.node = value,
             "--cdr-rotate" => {
                 let seconds: u64 = value.parse()?;
@@ -367,6 +390,19 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     if advertise.is_empty() {
         return Err("--advertise is required".into());
     }
+    // Read and checked before anything starts, so that a file with a
+    // mistake stops the start.
+    let trunks = trunks_file
+        .map(|file| {
+            let name = file.display().to_string();
+            let text =
+                std::fs::read_to_string(&file).map_err(|error| format!("{name}: {error}"))?;
+            let read = sip_server::trunks::read(&text, &name, most_trunks)?;
+            let latest = Arc::new(sip_server::trunks::Latest::new(read));
+            Ok::<_, Box<dyn std::error::Error>>((file, text, latest))
+        })
+        .transpose()?;
+    calling.trunks = trunks.as_ref().map(|(_, _, latest)| latest.clone());
     if media.is_empty() {
         media = advertise.clone();
     }
@@ -476,6 +512,15 @@ Give the process CAP_NET_ADMIN, or raise net.core.rmem_max to {} or more",
         }
         modules
     };
+    if let Some((file, text, latest)) = &trunks {
+        let trunks = latest.trunks();
+        eprintln!(
+            "telesto: trunks {}, version {}: {}",
+            file.display(),
+            version_of(text),
+            names_of(&trunks)
+        );
+    }
     let records_dropped = records.as_ref().map(cdr::Records::dropped_counter);
     let stats = std::thread::scope(|scope| {
         let reporter = std::thread::Builder::new()
@@ -499,12 +544,23 @@ Give the process CAP_NET_ADMIN, or raise net.core.rmem_max to {} or more",
             ),
             _ => None,
         };
+        let trunks_watcher = match &trunks {
+            Some((file, text, latest)) if !trunks_reload.is_zero() => Some(
+                std::thread::Builder::new()
+                    .name("trunks".into())
+                    .spawn_scoped(scope, || {
+                        watch_trunks(&stop, file, text, latest, most_trunks, trunks_reload)
+                    }),
+            ),
+            _ => None,
+        };
         let stats = run_cores(config, sockets, streams, &relay, &events, &stop, &modules);
         // Whatever ended the cores ends the reporter and the watcher too.
         stop.now();
         reporter
             .map(|_| ())
             .and(watcher.transpose().map(|_| ()))
+            .and(trunks_watcher.transpose().map(|_| ()))
             .and(stats)
     })?;
     eprintln!("telesto: {stats:?}");
@@ -629,6 +685,78 @@ calls in progress keep theirs"
                     Err(error) => eprintln!(
                         "telesto: script {name}: version {id} not taken, version {taken} \
 goes on: {error}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// The trunks' names, for what the node says.
+fn names_of(trunks: &sip_server::trunks::Trunks) -> String {
+    match trunks.len() {
+        0 => "no trunk".into(),
+        count => format!(
+            "{count} trunk{} ({})",
+            if count == 1 { "" } else { "s" },
+            trunks
+                .list
+                .iter()
+                .map(|trunk| trunk.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Reads the trunks file again every `every` until the node stops, and
+/// offers each new version that can be read to the cores; one that
+/// cannot is said, once, and the trunks stay as they were.
+fn watch_trunks(
+    stop: &Stop,
+    file: &std::path::Path,
+    first: &str,
+    latest: &sip_server::trunks::Latest,
+    most: usize,
+    every: Duration,
+) {
+    let name = file.display().to_string();
+    let mut last: Result<String, String> = Ok(first.to_string());
+    let mut taken = version_of(first);
+    let mut next = std::time::Instant::now() + every;
+    while !stop.stopped() {
+        std::thread::sleep(every.min(Duration::from_millis(250)));
+        if std::time::Instant::now() < next {
+            continue;
+        }
+        next = std::time::Instant::now() + every;
+        let read = std::fs::read_to_string(file).map_err(|error| error.to_string());
+        if read == last {
+            continue;
+        }
+        last = read;
+        match &last {
+            Err(error) => {
+                eprintln!("telesto: trunks {name} cannot be read, version {taken} goes on: {error}")
+            }
+            Ok(text) => {
+                let id = version_of(text);
+                if id == taken {
+                    eprintln!("telesto: trunks {name}: version {id} goes on");
+                    continue;
+                }
+                match sip_server::trunks::read(text, &name, most) {
+                    Ok(trunks) => {
+                        eprintln!(
+                            "telesto: trunks {name}, version {id}: {}",
+                            names_of(&trunks)
+                        );
+                        latest.offer(trunks);
+                        taken = id;
+                    }
+                    Err(error) => eprintln!(
+                        "telesto: trunks {name}: version {id} not taken, version {taken} goes on: \
+{error}"
                     ),
                 }
             }

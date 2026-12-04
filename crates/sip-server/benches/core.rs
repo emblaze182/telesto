@@ -281,5 +281,70 @@ Call-ID: c{number}@test\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
             black_box((invite, ringing, ok, ack, bye, bye_ok));
         })
     });
+    // A trunk's refresh, as it comes every 48 minutes for an hour's
+    // registration: REGISTER, the registrar's challenge, REGISTER with
+    // its digest answer, and the 200. The registrar's two responses are
+    // built in the loop, as the phones' messages are in `core/call`.
+    let mut trunked = Core::new(
+        Config {
+            port: 5060,
+            advertise_v4: Some("192.0.2.1".parse().unwrap()),
+            advertise_v6: None,
+            route: CALLEE.parse().unwrap(),
+            route_protocol: Protocol::Udp,
+            tcp_port: 5060,
+            tls_port: 5061,
+            timers: Default::default(),
+            session_timers: Some(Default::default()),
+            timer_c: sip_server::TIMER_C,
+            core: 0,
+            signals: Default::default(),
+            admission: Default::default(),
+            calling: Default::default(),
+        },
+        Capture::default(),
+        start,
+    );
+    let trunks = sip_server::trunks::read(
+        r#"return { { name = "carrier", registrar = "sip:198.51.100.7", user = "5550100",
+             domain = "carrier.example", password = "s3cret" } }"#,
+        "trunks.lua",
+        1,
+    )
+    .unwrap();
+    let registrar: SocketAddr = "198.51.100.7:5060".parse().unwrap();
+    let cycle = |core: &mut Core<Capture>, at: Instant, media: &mut NoMedia| {
+        let register = String::from_utf8(core.transport().0.pop().unwrap()).unwrap();
+        let challenged = response(&register, "401 Unauthorized", "r", "").replacen(
+            "Content-Length",
+            "WWW-Authenticate: Digest realm=\"carrier.example\", \
+nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", qop=\"auth\", algorithm=MD5\r\n\
+Content-Length",
+            1,
+        );
+        core.receive(challenged.as_bytes(), registrar, at, media);
+        let answered = String::from_utf8(core.transport().0.pop().unwrap()).unwrap();
+        let ok = response(&answered, "200 OK", "r", "").replacen(
+            "Content-Length",
+            "Expires: 3600\r\nContent-Length",
+            1,
+        );
+        core.receive(ok.as_bytes(), registrar, at, media);
+        core.transport().0.clear();
+    };
+    let mut at = start;
+    trunked.set_trunks(std::sync::Arc::new(trunks), at, &mut media);
+    cycle(&mut trunked, at, &mut media);
+    criterion.bench_function("core/register", |bencher| {
+        bencher.iter(|| {
+            // The refresh is due: the timer sends it.
+            at += Duration::from_secs(2_880);
+            trunked.timers(at, &mut media);
+            cycle(&mut trunked, at, &mut media);
+            black_box(trunked.registering());
+        })
+    });
+    assert_eq!(trunked.registering(), 1);
+
     criterion.final_summary();
 }

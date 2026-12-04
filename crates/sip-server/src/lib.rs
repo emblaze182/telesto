@@ -49,6 +49,7 @@ pub mod identity;
 pub mod names;
 pub mod signals;
 pub mod streams;
+pub mod trunks;
 pub mod wheel;
 
 pub use cores::{bind_udp, run_cores};
@@ -294,6 +295,9 @@ pub struct Calling {
     /// the Via of a request whose response cannot reach the address it
     /// came from (RFC 3263 5). Off by default.
     pub names_in: bool,
+    /// The node's trunks, from its file (`trunks`), which every core
+    /// follows as it changes; none by default.
+    pub trunks: Option<std::sync::Arc<trunks::Latest>>,
 }
 
 /// How many targets one call may have at once by default.
@@ -306,6 +310,7 @@ impl Default for Calling {
             options: signal::Options::default(),
             names: None,
             names_in: false,
+            trunks: None,
         }
     }
 }
@@ -468,6 +473,10 @@ enum Due {
     /// 64*T1 after our CANCEL of an attempt let go: its INVITE is given
     /// up if still no final response came.
     FormerGiveUp(TransactionId),
+    /// A registration to a trunk is due again: its refresh, its next
+    /// try, or the end of its wait for DNS. With its generation, so a
+    /// timer set before the last one does nothing.
+    Register(u64, u32),
 }
 
 /// How long a callee by name waits for DNS at the most, for its first
@@ -825,6 +834,17 @@ pub struct Core<T: Transport> {
     naming: Vec<Naming>,
     via_named: Map<TransactionId, sip_dns::Target>,
     replies: std::collections::VecDeque<Kept>,
+    /// The node's trunks as last taken, and the version of the file they
+    /// came from (`trunks_changed`); the registrations this core holds,
+    /// its REGISTERs in flight, the registrars by name that wait for DNS,
+    /// and whether a drain has taken the registrations back.
+    trunks: std::sync::Arc<trunks::Trunks>,
+    trunks_seen: u64,
+    registrations: Map<u64, trunks::Registration>,
+    next_registration: u64,
+    register_tx: Map<TransactionId, u64>,
+    registrars_waiting: Vec<u64>,
+    trunks_taken_back: bool,
 }
 
 impl<T: Transport> Core<T> {
@@ -917,6 +937,13 @@ impl<T: Transport> Core<T> {
             naming: Vec::new(),
             via_named: Map::default(),
             replies: std::collections::VecDeque::new(),
+            trunks: Default::default(),
+            trunks_seen: 0,
+            registrations: Map::default(),
+            next_registration: 1,
+            register_tx: Map::default(),
+            registrars_waiting: Vec::new(),
+            trunks_taken_back: false,
         }
     }
 
@@ -1016,13 +1043,15 @@ impl<T: Transport> Core<T> {
         self.draining = true;
     }
 
-    /// Whether a draining core may stop: it holds no call, and nothing it
-    /// sent or was sent still needs a peer (`Transactions::waiting`), such
-    /// as our BYE with no answer yet or our 503 not yet acknowledged.
-    /// What only absorbs repeats is not waited for.
+    /// Whether a draining core may stop: it holds no call and no
+    /// registration to a trunk not yet taken back, and nothing it sent or
+    /// was sent still needs a peer (`Transactions::waiting`), such as our
+    /// BYE with no answer yet or our 503 not yet acknowledged. What only
+    /// absorbs repeats is not waited for.
     pub fn drained(&self) -> bool {
         self.draining
             && self.calls.is_empty()
+            && self.registrations.is_empty()
             && self.bye_after_ack.is_empty()
             && self.transactions.waiting() == 0
     }
@@ -1108,7 +1137,9 @@ impl<T: Transport> Core<T> {
                 + self.locating.len()
                 + self.naming.len()
                 + self.via_named.len()
-                + self.replies.len(),
+                + self.replies.len()
+                + self.register_tx.len()
+                + self.registrars_waiting.len(),
             timers: self.wheel.len(),
         }
     }
@@ -1208,6 +1239,10 @@ impl<T: Transport> Core<T> {
     /// Fires every timer due by `now`.
     pub fn timers<M: Media>(&mut self, now: Instant, media: &mut M) {
         self.now = now;
+        // A drain takes the registrations to trunks back, once.
+        if self.draining && !std::mem::replace(&mut self.trunks_taken_back, true) {
+            self.take_back_trunks(media);
+        }
         while let Some(due) = self.wheel.pop_due(now) {
             match due {
                 Due::Tx(id, timer) => {
@@ -1244,6 +1279,7 @@ impl<T: Transport> Core<T> {
                     self.look_again(key, leg, media);
                 }
                 Due::FormerGiveUp(id) => self.former_give_up(id, media),
+                Due::Register(id, generation) => self.registration_due(id, generation, media),
             }
         }
         self.poll_modules(media);
@@ -2047,6 +2083,9 @@ impl<T: Transport> Core<T> {
         from: Flow,
         media: &mut M,
     ) {
+        if self.register_tx.contains_key(&id) {
+            return self.register_response(id, message, media);
+        }
         let (key, leg) = match self.client_tx.get(&id) {
             Some(&(key, leg, Sent::Invite)) => (key, leg),
             Some(&(_, _, Sent::Refresh(_))) => {
@@ -2774,6 +2813,7 @@ impl<T: Transport> Core<T> {
                 self.reply_onward(reply);
             }
         }
+        self.registrars_named(media);
     }
 
     /// Whether names in requests that come to the node are looked up.
@@ -4073,7 +4113,13 @@ impl<T: Transport> Core<T> {
                 TxAction::Send(id) => {
                     if let Some((bytes, to)) = self.transactions.outgoing(id) {
                         let leg = self.client_tx.get(&id).map(|&(key, leg, _)| (key, leg));
-                        match expect_for(&self.calls, leg, to) {
+                        let expect = match self.register_tx.get(&id) {
+                            Some(registration) => {
+                                trunks::expect_for(&self.registrations, *registration, to)
+                            }
+                            None => expect_for(&self.calls, leg, to),
+                        };
+                        match expect {
                             Some(expect) => self.transport.send_checked(bytes, to, expect),
                             None => self.transport.send(bytes, to),
                         }
@@ -4096,6 +4142,9 @@ impl<T: Transport> Core<T> {
                     self.wheel.set(self.now, after, Due::Tx(id, timer));
                 }
                 TxAction::TimedOut(id) => {
+                    if self.register_tx.contains_key(&id) {
+                        self.register_timed_out(id, media);
+                    }
                     if let Some(&(_, _, Sent::Refresh(dialog))) = self.client_tx.get(&id) {
                         let mut more = Vec::new();
                         self.dialogs.request_failed(dialog, &mut more);
@@ -4122,6 +4171,7 @@ impl<T: Transport> Core<T> {
                 TxAction::Terminated(id) => {
                     self.untrack_stream(id);
                     self.via_named.remove(&id);
+                    self.register_tx.remove(&id);
                     let client = self.client_tx.remove(&id);
                     self.server_tx.remove(&id);
                     if let Some((key, leg, Sent::Invite)) = client {
@@ -5295,6 +5345,7 @@ pub(crate) fn run_core(
         }
         core.timers(now, &mut media);
         core.names_changed(now, &mut media);
+        core.trunks_changed(now, &mut media);
         if let Some(events) = events {
             while let Ok(event) = events.try_recv() {
                 // The core that owns the leg's call acts; the others do

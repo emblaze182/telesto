@@ -29,6 +29,8 @@ session = { path = "../session" }
 script = { path = "../script" }
 signal = { path = "../signal" }
 sip-dialog = { path = "../sip-dialog" }
+# Digest answers to the challenges of trunks.
+sip-digest = { path = "../sip-digest" }
 sip-message = { path = "../sip-message" }
 sip-transaction = { path = "../sip-transaction" }
 # One UDP port and one TCP port shared by every signaling core.
