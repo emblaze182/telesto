@@ -101,7 +101,9 @@ Contact where it is one, else the address the request came from.
 
 Every answer is kept in memory for its TTL. An expired one is asked
 again when it is next used, and while that answer is not back, the old
-one serves for up to a day (RFC 8767). Nothing is looked up ahead of a
+one serves for up to a day (RFC 8767). At most 10,000 answers are kept,
+one for each name and record type; once that many are held, the eighth
+that expires soonest is let go at once. Nothing is looked up ahead of a
 call. A DNS server that does not answer within a second gives way to
 the next; a question no server answers within five seconds has failed.
 DNSSEC is not checked.

@@ -200,6 +200,135 @@ fn the_cache_holds_a_bounded_number_of_names() {
     assert!(!cache.asking(&key("n4.example"), after));
 }
 
+/// At the bound an eighth makes way at once, those that expire first, so
+/// that the answers after it find room without a look through the cache.
+#[test]
+fn at_the_bound_the_eighth_that_expires_first_makes_way() {
+    let limits = Limits {
+        most_names: 16,
+        ..Limits::default()
+    };
+    let mut cache = Cache::new(limits);
+    let t0 = Instant::now();
+    // TTLs of 100 to 1,600 s, put in out of order.
+    for index in [7, 3, 12, 0, 15, 9, 1, 4, 14, 6, 10, 2, 13, 8, 11, 5] {
+        let ttl = 100 * (index + 1);
+        cache.answered(&key(&format!("n{index}.example")), records(ttl), t0);
+    }
+    assert_eq!(cache.len(), 16);
+    cache.answered(&key("new.example"), records(50), t0);
+    assert_eq!(cache.len(), 15, "16 / 8 went");
+    let after = t0 + S;
+    let found = |cache: &Cache, name: &str| cache.look(&key(name), after, after).found.is_some();
+    assert!(!found(&cache, "n0.example") && !found(&cache, "n1.example"));
+    for index in 2..16 {
+        assert!(found(&cache, &format!("n{index}.example")), "n{index}");
+    }
+    assert!(found(&cache, "new.example"));
+    // The next one finds room: nobody goes.
+    cache.answered(&key("next.example"), records(50), t0);
+    assert_eq!(cache.len(), 16);
+    assert!(found(&cache, "n2.example"));
+}
+
+/// Among names that expire at the same time an eighth goes all the same,
+/// and a name being asked never does.
+#[test]
+fn at_the_bound_an_eighth_goes_among_equals_and_never_one_asked() {
+    let limits = Limits {
+        most_names: 16,
+        ..Limits::default()
+    };
+    let t0 = Instant::now();
+    let mut cache = Cache::new(limits);
+    for index in 0..16 {
+        cache.answered(&key(&format!("n{index}.example")), records(60), t0);
+    }
+    cache.answered(&key("new.example"), records(60), t0);
+    assert_eq!(cache.len(), 15);
+
+    let mut cache = Cache::new(limits);
+    for index in 0..16 {
+        cache.answered(&key(&format!("n{index}.example")), records(60), t0);
+    }
+    for index in 1..16 {
+        assert!(cache.asking(&key(&format!("n{index}.example")), t0));
+    }
+    cache.answered(&key("new.example"), records(60), t0);
+    assert_eq!(cache.len(), 16, "only the one not asked went");
+    let after = t0 + S;
+    assert!(cache.look(&key("n0.example"), after, after).found.is_none());
+    for index in 1..16 {
+        let name = format!("n{index}.example");
+        assert!(
+            cache.look(&key(&name), after, after).found.is_some(),
+            "{name}"
+        );
+    }
+}
+
+/// What an answer costs to put in, below the bound and at it, where names
+/// must make way; the mean, and apart the answers that made way, as the
+/// cores wait for the cache while an answer goes in. `cargo test
+/// --release -p sip-dns --test cache -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn what_an_answer_costs_at_the_bound() {
+    const HELD: usize = 10_000;
+    const MORE: usize = 50_000;
+    let names: Vec<Key> = (0..HELD + MORE)
+        .map(|index| key(&format!("host-{index}.example.net")))
+        .collect();
+    for (what, most_names) in [("below the bound", HELD + MORE), ("at the bound", HELD)] {
+        let mut cache = Cache::new(Limits {
+            most_names,
+            ..Limits::default()
+        });
+        let t0 = Instant::now();
+        for (index, name) in names[..HELD].iter().enumerate() {
+            cache.answered(name, records(60 + index as u32 % 3_600), t0);
+        }
+        // (count, total, longest, over 50 µs) of the answers that made
+        // way, and of the rest.
+        let mut made_way = (0u32, Duration::ZERO, Duration::ZERO, 0u32);
+        let mut rest = made_way;
+        let start = Instant::now();
+        for (index, name) in names[HELD..].iter().enumerate() {
+            let before = cache.len();
+            let one = Instant::now();
+            cache.answered(name, records(60 + index as u32 % 3_600), t0);
+            let took = one.elapsed();
+            let tally = if cache.len() <= before {
+                &mut made_way
+            } else {
+                &mut rest
+            };
+            tally.0 += 1;
+            tally.1 += took;
+            tally.2 = tally.2.max(took);
+            tally.3 += u32::from(took > Duration::from_micros(50));
+        }
+        let mean = start.elapsed().as_nanos() as f64 / MORE as f64;
+        let each = |(count, total, _, _): (u32, Duration, Duration, u32)| {
+            total.as_nanos() as f64 / f64::from(count.max(1))
+        };
+        println!(
+            "{what}: {mean:.0} ns an answer; {} made way, {:.0} ns each, the longest {} ns, \
+             {} over 50 µs; {} did not, {:.0} ns each, the longest {} ns, {} over 50 µs; \
+             {} names held",
+            made_way.0,
+            each(made_way),
+            made_way.2.as_nanos(),
+            made_way.3,
+            rest.0,
+            each(rest),
+            rest.2.as_nanos(),
+            rest.3,
+            cache.len()
+        );
+    }
+}
+
 #[test]
 fn old_names_are_swept_once_they_can_serve_no_more() {
     let mut cache = Cache::new(Limits::default());

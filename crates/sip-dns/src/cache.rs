@@ -12,8 +12,10 @@
 //!   serves when its refresh has waited `Limits::wait`, or has failed, for
 //!   at most `Limits::stale_for` after it expired; a name whose refresh
 //!   failed is asked again no sooner than `Limits::recheck` after.
-//! - **Bounded**: at most `Limits::most_names` entries; a new one takes
-//!   the place of the one that expires first, never of one being asked.
+//! - **Bounded**: at most `Limits::most_names` entries. Once it is full,
+//!   an eighth of it makes way at once, those that expire first, never
+//!   one being asked: the answers after find room without a look through
+//!   the cache, which the cores wait for.
 
 use crate::wire::{Data, Name, Outcome};
 use std::collections::HashMap;
@@ -49,6 +51,7 @@ pub struct Limits {
     /// How long a refresh is waited for before the expired answer serves:
     /// 1.8 s (RFC 8767 5).
     pub wait: Duration,
+    /// The most entries held: 10,000.
     pub most_names: usize,
 }
 
@@ -253,8 +256,9 @@ impl Cache {
         }
     }
 
-    /// Room for `key`: it has an entry, or there is space, or one not
-    /// being asked makes way, the one that expires first.
+    /// Room for `key`: it has an entry, or there is space, or those not
+    /// being asked make way, an eighth of the bound at once, those that
+    /// expire first.
     fn room(&mut self, key: &Key, now: Instant) -> bool {
         if self.entries.contains_key(key) || self.entries.len() < self.limits.most_names {
             return true;
@@ -263,19 +267,41 @@ impl Cache {
         if self.entries.len() < self.limits.most_names {
             return true;
         }
-        let first = self
+        let mut ends: Vec<Option<Instant>> = self
             .entries
-            .iter()
-            .filter(|(_, entry)| entry.asking_since.is_none())
-            .min_by_key(|(_, entry)| entry.expires.or(entry.failed_at))
-            .map(|(key, _)| key.clone());
-        match first {
-            Some(first) => {
-                self.entries.remove(&first);
-                true
-            }
-            None => false,
+            .values()
+            .filter(|entry| entry.asking_since.is_none())
+            .map(Self::end)
+            .collect();
+        if ends.is_empty() {
+            return false;
         }
+        let going = (self.limits.most_names / 8).clamp(1, ends.len());
+        let (earlier, &mut last, _) = ends.select_nth_unstable(going - 1);
+        // All that end before `last` go; of those that end at it, as many
+        // as make up the eighth.
+        let mut at_last = going - earlier.iter().filter(|end| **end < last).count();
+        self.entries.retain(|_, entry| {
+            if entry.asking_since.is_some() {
+                return true;
+            }
+            let end = Self::end(entry);
+            if end < last {
+                return false;
+            }
+            if end == last && at_last > 0 {
+                at_last -= 1;
+                return false;
+            }
+            true
+        });
+        true
+    }
+
+    /// Where an entry stands among those that make way: the first to end
+    /// goes first.
+    fn end(entry: &Entry) -> Option<Instant> {
+        entry.expires.or(entry.failed_at)
     }
 
     pub fn len(&self) -> usize {
